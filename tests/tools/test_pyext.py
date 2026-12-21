@@ -103,6 +103,19 @@ def test_driver_on_python_311_without_pytest(workspace, built_fx):
     assert f"{python}): 2 of 2 files passed" in result.stdout
 
 
+def test_driver_on_several_interpreters(workspace, built_fx):
+    other = workspace.root / "build" / "tmp" / "other-python"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
+    other.chmod(0o755)
+    result = workspace.tool("pyext.py", "test", "fx", "--no-build", "--python", sys.executable, "--python", other, check=True)
+    assert f"{sys.executable}): 2 of 2 files passed" in result.stdout and f"{other}): 2 of 2 files passed" in result.stdout
+    other.write_text("#!/bin/sh\nexit 3\n")
+    result = workspace.tool("pyext.py", "test", "fx", "--no-build", "--python", other, "--python", sys.executable, check=False)
+    assert result.returncode == 1 and "0 of 2 files passed" in result.stdout and "2 of 2 files passed" in result.stdout
+    assert f"failed on {other}" in result.stdout
+
+
 def test_driver_takes_the_interpreter_from_python_ref(workspace, tmp_path):
     result = workspace.tool("pyext.py", "test", "fx", "--no-build", "--dry-run", env={"PYTHON_REF": sys.executable}, check=True)
     assert f"{sys.executable} -X faulthandler -m pytest" in result.stdout

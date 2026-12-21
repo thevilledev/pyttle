@@ -123,8 +123,8 @@ functions, without Python (see `tools/rattle-build --test` below).
 
 Run them with `python3` (the two `.sh` files with `sh`). `NAME` is a crate, or a folder with crates:
 `tools/pyext.py test examples`. Useful options of `tools/pyext.py`: `--backend`, `--release`, `--checked`
-([checked mode](guide/memory.md#checked-mode)), `--python PATH` (the Python that runs the tests), `--no-build`,
-`--dry-run`. The tools run compilers under `nice -n 15`; `--no-nice` turns that off.
+([checked mode](guide/memory.md#checked-mode)), `--python PATH` (the Python that runs the tests; repeat it for several),
+`--no-build`, `--dry-run`. The tools run compilers under `nice -n 15`; `--no-nice` turns that off.
 
 ## Environment variables
 
@@ -153,15 +153,18 @@ Setting the three output folders to private ones lets several builds run side by
   Python 3.11 and 3.12 if they are installed;
 - `tests/py/test_demo.py`, if the crate has a `demo.py`: it runs and prints what the README beside it shows.
 
-The Python needs pytest, and numpy for the array tests. To test on another Python version, use `--python`; it borrows
-pytest from the running one if it has none:
+The Python needs pytest, and numpy for the array tests. To test on other Python versions, use `--python`, once for
+each; one that has no pytest borrows that of the running one:
 
 ```sh
 python3 tools/pyext.py test pydemo                                        # the suite of the framework
 python3 tools/pyext.py test pydemo --backend rattle --checked
-python3 tools/pyext.py test pydemo --no-build --python python3.11
+python3 tools/pyext.py test pydemo --no-build --python python3.11         # the same file on another Python
+python3 tools/pyext.py test pydemo examples --python python3.11 --python python3.12
 python3 -m pytest                                                         # the tests of the tools and of these pages
 ```
+
+`PYTHONS="python3.11 python3.12" sh tools/check.sh` adds these versions to the tests of the extensions.
 
 `test_binding.py` also compares the argument binder with Python's own on random calls, if `hypothesis` is installed.
 
