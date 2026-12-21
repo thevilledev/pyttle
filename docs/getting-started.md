@@ -17,7 +17,7 @@ You do not need to know Rattle. The code below is in its Rust dialect, and reads
 Clone this repository into a folder named `pyttle`, and make a project folder next to it:
 
 ```sh
-git clone https://github.com/thevilledev/rattle-pyo3 pyttle
+git clone https://github.com/thevilledev/pyttle
 python3 -m venv venv && . venv/bin/activate
 python3 -m pip install pytest
 mkdir my-project && cd my-project
