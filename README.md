@@ -90,7 +90,7 @@ You need Linux on x86-64, Python 3.11 to 3.13 with its headers (`python3-dev`), 
 toolchain (tested with 1.97).
 
 ```sh
-git clone https://github.com/thevilledev/rattle-pyo3 pyttle && cd pyttle
+git clone https://github.com/thevilledev/pyttle && cd pyttle
 python3 -m venv .venv && . .venv/bin/activate
 python3 -m pip install pytest numpy
 
