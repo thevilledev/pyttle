@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+//! isprime_core: a primality test that is proved correct. It knows nothing of Python.
+
+/// Whether `n` is a prime number, by trial division.
+// The marked lines are the contract. It holds for every `n`: the function does not panic, it ends, and its result is
+// `true` exactly if `n` is prime, as specs/Lib.antt defines that.
+#[total] // @rattle
+pub fn is_prime(n: u64) -> bool
+    ensures { (result ≡ true) ↔ specs.Prime n } // @rattle
+{
+    if n < 2 {
+        return false;
+    }
+    let mut divisor = 2;
+    while divisor <= n / divisor {
+        if n % divisor == 0 {
+            return false;
+        }
+        divisor += 1;
+    }
+    true
+}

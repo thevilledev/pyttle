@@ -43,6 +43,17 @@ path = "examples/primes"
 deps = ["pyttle"]
 kind = "pyext"
 
+# isprime calls isprime_core, whose contract is proved by tools/prove.py. The builds treat both like any crate.
+
+[crates.isprime_core]
+path = "examples/isprime/core"
+proved = true
+
+[crates.isprime]
+path = "examples/isprime"
+deps = ["pyttle", "isprime_core"]
+kind = "pyext"
+
 [crates.ufuncs]
 path = "examples/ufuncs"
 deps = ["pyttle"]

@@ -76,7 +76,7 @@ A development build of a small module takes a few seconds, and only what changed
 take longer and make faster code. They print `note: this code is specialized, so no theorem covers it`, which is
 only information.
 
-Modules are linked with `--unproved`: the crates carry no contracts, and nothing is proved about them. See
+Modules are linked with `--unproved`: the framework carries no contracts, and nothing is proved about a module. See
 [Architecture](architecture.md#what-is-not-proved).
 
 ## The manifest
@@ -251,6 +251,8 @@ verified, and the proof checker. Rattle's
 [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists what is known to be
 wrong with them. A contract can also say less than it seems to, so read `specs/`, and see that the proof fails when you
 break the code.
+
+[Verified cores](verified.md) goes through an example, from the contract to the module.
 
 ## Shipping a module
 

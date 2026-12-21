@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+//! isprime: the thin layer over isprime_core. The core is proved correct; this crate and pyttle are not.
+
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+use pyttle::{PyErr, PyModule, PyResult, Python, pyfunctions, pymodule};
+
+pyfunctions! {
+    mod isprime_fns;
+
+    /// Whether n is a prime number.
+    fn is_prime(py: Python, n: u64) -> bool {
+        py.allow_threads(|| isprime_core::is_prime(n))
+    }
+
+    /// The primes from start up to, but not including, stop. The answers of is_prime are proved; that this loop
+    /// asks about the right numbers, and keeps the right ones, is only tested.
+    fn primes(py: Python, start: u64, stop: u64) -> PyResult<Vec<u64>> {
+        if stop.saturating_sub(start) > 10_000_000 {
+            return Err(PyErr::value_error("at most 10 million numbers at a time"));
+        }
+        Ok(py.allow_threads(|| (start..stop).filter(|&n| isprime_core::is_prime(n)).collect()))
+    }
+}
+
+fn isprime_init(_py: Python, module: &PyModule) -> PyResult<()> {
+    isprime_fns::register(module)
+}
+
+pymodule!(PyInit_isprime, "isprime", "Primality by a proved function.", isprime_init);

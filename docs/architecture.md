@@ -135,7 +135,7 @@ up to twice as slow as optimized ones.
 
 ## What is not proved
 
-Rattle can prove a program correct against its contracts, down to the machine code. None of that is used here. The
+Rattle can prove a program correct against its contracts, down to the machine code. The framework uses none of that. Its
 crates contain no contracts, and the link step says `--unproved`. The compiler then checks types, borrows and `Send`,
 as rustc does, and the Rust dialect checks indexing and integer arithmetic at run time (a failed check is a panic).
 Beyond that Rattle makes no guarantees for unproved builds; its documentation warns that even safe code can corrupt
@@ -148,3 +148,6 @@ What takes the place of proofs:
 - the pydemo suite covers every feature, including hostile arguments, reference counts, threads and interpreter
   shutdown, on both backends;
 - [checked mode](guide/memory.md#checked-mode) verifies results, the GIL and reference counts at run time.
+
+A crate of yours that does not depend on pyttle can be proved, and called from a module: see
+[Verified cores](verified.md).

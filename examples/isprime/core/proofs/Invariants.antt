@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌∣◌
+from RattleGenerated.Prelude use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.isprime_core.crate.given use is_prime-given
+
+abbrev pub is_prime {𝓁} : is_prime-given {𝓁, _}
+is_prime = record {
+  -- each time around: no number from 2 up to `divisor` divides n
+  loop-divisor = λ now. (2 ≤ now.divisor) × ((d : ℕ) → 1 < d → d < now.divisor → ¬ (d ∣ now.n));
+  -- this decreases, so the loop ends
+  loop-divisor-measure = λ now. now.n - now.divisor;
+}

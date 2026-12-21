@@ -97,7 +97,7 @@ python3 -m pip install pytest numpy
 python3 tools/pyext.py build hello                          # rustc is the default backend
 PYTHONPATH=build/py/shadow python3 examples/hello/demo.py
 
-python3 tools/pyext.py test examples                        # build and test all five examples
+python3 tools/pyext.py test examples                        # build and test all six examples
 ```
 
 Then follow the [tutorial](docs/getting-started.md), which starts a module of your own in an empty folder.
@@ -144,9 +144,10 @@ has the details.
 
 ## Limits you should know
 
-- **Rattle's verification guarantees do not apply here.** The crates carry no Rattle contracts, and Rattle builds are
-  linked with `--unproved`. What stands behind this code is tests, not proofs. Rattle's own documentation says of
-  unproved builds that it makes no guarantees, and that even safe code can corrupt memory.
+- **Rattle's verification guarantees do not apply to a module.** The framework carries no Rattle contracts, and Rattle
+  builds are linked with `--unproved`. What stands behind this code is tests, not proofs. Rattle's own documentation
+  says of unproved builds that it makes no guarantees, and that even safe code can corrupt memory. You can have a crate
+  below your module proved: see [Verified cores](docs/verified.md) for what that covers.
 - **A panic ends the Python process**, and so does running out of memory in an ordinary allocation. There is no
   `PanicException`. Return errors instead; [Errors](docs/guide/errors.md#panics) says how to stay clear.
 - Rattle is a research preview ("not maintained", its README says), and this repository was tested with one revision
@@ -156,7 +157,8 @@ has the details.
 
 - [Getting started](docs/getting-started.md): from an empty folder to an imported module
 - [Guide](docs/guide/README.md): functions, classes, errors, conversions, NumPy, threads, memory
-- [Examples](examples/README.md): five small modules
+- [Examples](examples/README.md): six small modules
+- [Verified cores](docs/verified.md): having the pure part of a module proved correct (optional)
 - [Building](docs/building.md): both backends, the manifest, all tools
 - [Architecture](docs/architecture.md): how it works, from the macros to the C API
 - [PyO3 comparison](docs/pyo3.md)

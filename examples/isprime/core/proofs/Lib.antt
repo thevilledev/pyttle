@@ -1,0 +1,75 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌∣◌
+from RattleGenerated.Prelude use
+    inl, inr, refl, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.isprime_core.crate.needs use
+    is_prime-loop-divisor-preserved-goal, is_prime-returns-goal, is_prime-returns-then-rem-eq0-goal
+from Rattle.isprime_core.specs use Prime
+from native.Nat use
+    div-lt_iff_lt-mul, div-mul_cancel, dvd-mul_right, dvd_of_mod-eq-zero, le-div_iff_mul-le, mod-eq-zero_of_dvd,
+    pos_of_dvd_of_pos
+from std.Path use subst
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+-- What the loop has found out about n once it reaches q.
+abbrev Clear : ℕ → ℕ → Type 0
+Clear n q = (d : ℕ) → 1 < d → d < q → ¬ (d ∣ n)
+
+-- A divisor that is at least 2, and at most the root of n, shows that n isn't prime.
+composite : (n q : ℕ) → 2 ≤ q → q ≤ n / q → n % q ≡ 0 → ¬ Prime n
+composite n q two small zero prime =
+    let square : q * q ≤ n = (le-div_iff_mul-le {k = q} {x = q} {y = n} omega).0 small in
+    elim (prime.1 q (dvd_of_mod-eq-zero q zero)) [
+      | inl one ↦ absurd (omega (one, two))
+      | inr all ↦ absurd (grind (all, two, square))
+    ]
+
+-- If n has no divisor from 2 up to its root, it has none above that either: its cofactor would be below.
+prime : (n q : ℕ) → 2 ≤ n → n / q < q → Clear n q → Prime n
+prime n q two root clear = (two, λ d divides. go d divides (pos_of_dvd_of_pos divides omega))
+  where
+    go : (d : ℕ) → d ∣ n → 0 < d → (d ≡ 1) ⊎ (d ≡ n)
+    go d divides pos =
+        let k : ℕ = n / d in
+        let product : k * d ≡ n = div-mul_cancel d divides in
+        let square : n < q * q = (div-lt_iff_lt-mul {k = q} {x = n} {y = q} omega).0 root in
+        let divides' : k ∣ n = subst (λ m. k ∣ m) product (dvd-mul_right k d) in
+        let cases : (d ≡ 1) ⊎ (((1 < d) × (d < q)) ⊎ (q ≤ d)) = omega in
+        elim cases [
+          | inl one ↦ inl one
+          | inr (inl between) ↦ absurd (clear d between.0 between.1 divides)
+          | inr (inr large) ↦
+              let small : k < q = grind (product, square, large) in
+              let split : (k ≡ 0) ⊎ ((k ≡ 1) ⊎ (1 < k)) = omega in
+              elim split [
+                | inl none ↦ absurd (grind (product, none, two))
+                | inr (inl one) ↦ inr (grind (product, one))
+                | inr (inr more) ↦ absurd (clear k more small divides')
+              ]
+        ]
+
+-- One more number without n in its multiples.
+step : (n q r : ℕ) → r ≡ q + 1 → ¬ (n % q ≡ 0) → Clear n q → Clear n r
+step n q r next left clear d above below divides =
+    let cases : (d < q) ⊎ (d ≡ q) = omega in
+    elim cases [
+      | inl before ↦ clear d above before divides
+      | inr here ↦ left (subst (λ m. n % m ≡ 0) here (mod-eq-zero_of_dvd d divides))
+    ]
+
+pub is_prime-returns-then-rem-eq0 {𝓁} : is_prime-returns-then-rem-eq0-goal {𝓁}
+is_prime-returns-then-rem-eq0 known =
+    let no = composite _ _ known.loop-divisor.invariant.0 known.loop-divisor-test.is known.if-rem-eq0.is in
+    (λ clash. absurd grind_qf, λ is. absurd (no is))
+
+pub is_prime-loop-divisor-preserved {𝓁} : is_prime-loop-divisor-preserved-goal {𝓁}
+is_prime-loop-divisor-preserved known =
+    let next = known.divisor.is in
+    (omega (next, known.loop-divisor.invariant.0), step _ _ _ next known.if-rem-eq0.is known.loop-divisor.invariant.1)
+
+pub is_prime-returns {𝓁} : is_prime-returns-goal {𝓁}
+is_prime-returns known =
+    (λ _. prime _ _ known.if-n-lt2.is known.loop-divisor-test.is known.loop-divisor.invariant.1, λ _. refl)
