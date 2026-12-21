@@ -263,13 +263,24 @@ def owner_name(keyword, header):
     return found.group(2) if found else None
 
 
+RATTLE_ONLY = re.compile(r"^[ \t]*// @rattle-begin[ \t]*$[\s\S]*?^[ \t]*// @rattle-end[ \t]*$|^.*//[ \t]*@rattle[ \t]*$", re.M)
+
+
+def without_contracts(text):
+    """`text` with the lines that only the Rattle build reads left empty, for a crate with `proved = true`: they hold its
+    contracts, which are no Rust and are checked by tools/prove.py. A line about `unsafe` code or the allocator stays."""
+    stays = re.compile(r"\bunsafe\b|\bextern\b|\bglobal_allocator\b")
+    return RATTLE_ONLY.sub(lambda m: "\n".join(line if stays.search(line) else "" for line in m.group().split("\n")), text)
+
+
 class Crate:
-    def __init__(self, name, files, profile, kind, root=None, max_lines=None):
+    def __init__(self, name, files, profile, kind, root=None, max_lines=None, proved=False):
         self.name, self.profile, self.kind, self.root = name, profile, kind, root
         self.max_lines = MAX_CRATE if max_lines is None else max_lines  # rattle.toml `max_lines`
         self.max_lines_set = max_lines is not None
         self.whole_test = name.endswith("_tests")
-        self.sources = [Source(path, path.read_text(encoding="utf-8", errors="replace"), self.whole_test) for path in files]
+        read = without_contracts if proved else str
+        self.sources = [Source(path, read(path.read_text(encoding="utf-8", errors="replace")), self.whole_test) for path in files]
         test_mods = {name for source in self.sources for name in source.test_mods}
         for source in self.sources:
             parts = set(source.path.relative_to(root).with_suffix("").parts) if root else {source.path.stem}
@@ -521,7 +532,8 @@ def crates_at(path, profile=None, kind=None):
         name = named.get(folder, folder.name)
         spec = specs.get(name, {})
         its_kind = kind or spec.get("kind", "lib")
-        found.append(Crate(name, files, profile or profile_of(name, its_kind), its_kind, folder / "src", spec.get("max_lines")))
+        found.append(Crate(name, files, profile or profile_of(name, its_kind), its_kind, folder / "src", spec.get("max_lines"),
+                           spec.get("proved") is True))
     return found
 
 

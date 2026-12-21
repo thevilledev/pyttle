@@ -1,0 +1,5 @@
+#![dialect(Rust)]
+
+fn main() {
+    println!("{} {}", above::largest(3, 9, 4), small::after(&[1, 2], 1));
+}

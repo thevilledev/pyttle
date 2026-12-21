@@ -1,0 +1,4 @@
+from RattleGenerated.Prelude use ℕ, ◌≡◌, ◌⊎◌
+
+abbrev pub OneOf : ℕ → ℕ → ℕ → ℕ → Type 0
+OneOf n x y z = (n ≡ x) ⊎ ((n ≡ y) ⊎ (n ≡ z))

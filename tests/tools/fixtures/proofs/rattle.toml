@@ -1,0 +1,15 @@
+# Proved crates for tests/tools/test_prove.py, and an unproved program that calls them.
+
+[crates.small]
+path = "crates/small"
+proved = true
+
+[crates.above]
+path = "crates/above"
+deps = ["small"]
+proved = true
+
+[crates.glue]
+path = "crates/glue"
+deps = ["above", "small"]
+kind = "bin"

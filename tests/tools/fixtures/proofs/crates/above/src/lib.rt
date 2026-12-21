@@ -1,0 +1,11 @@
+#![dialect(Rust)]
+//! A crate whose proof rests on the contract of the crate below it.
+
+/// The largest of three numbers.
+#[total] // @rattle
+pub fn largest(x: u64, y: u64, z: u64) -> u64
+    ensures { (x ≤ result) × (y ≤ result) × (z ≤ result) } // @rattle
+    ensures { specs.OneOf result x y z } // @rattle
+{
+    small::larger(small::larger(x, y), z)
+}

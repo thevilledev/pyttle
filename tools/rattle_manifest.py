@@ -11,6 +11,7 @@
     stack = 16777216               # pyext: linker options of the Rattle build, in bytes
     foreign_stack = 4194304
     max_lines = 6000               # tools/lint_rt.py: a higher size limit for this crate
+    proved = true                  # lib: tools/prove.py proves it; the builds ignore this
 
     [package]
     license = "Apache-2.0"         # copied into the generated Cargo manifests
