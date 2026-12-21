@@ -2,8 +2,8 @@
 //! only the headers know, or a genuine C function address.
 
 use super::{
-    PyCFunctionFast, PyCFunctionFastKw, PyCFunctionO, PyObject, PyThreadState, PyTypeObject, Py_buffer, destructor,
-    getbufferproc, getter, hashfunc, newfunc, releasebufferproc, richcmpfunc, setter, unaryfunc,
+    PyCFunctionFast, PyCFunctionFastKw, PyCFunctionO, PyObject, PyThreadState, PyTypeObject, Py_buffer, PytlEntry,
+    destructor, getbufferproc, getter, hashfunc, newfunc, releasebufferproc, richcmpfunc, setter, unaryfunc,
 };
 use std::ffi::{c_char, c_int, c_ulong, c_void};
 
@@ -67,6 +67,13 @@ unsafe extern "C" {
     pub safe fn pytl_gil_check() -> c_int;
     /// `PYTL_ABI_RUNNING`: `Py_Version`; `PYTL_ABI_HEADERS`: `PY_VERSION_HEX`; `PYTL_ABI_OBJECT_SIZE`.
     pub safe fn pytl_abi(which: c_int) -> c_ulong;
+    /// Refuses interpreters that the module cannot run on: -1 with an exception, and then nothing else may be called.
+    /// 1 if every entry point has to call the next two functions, which only a build with an own stack may.
+    pub fn pytl_check_interpreter(own_stack: c_int) -> c_int;
+    /// Rattle build only: tells CPython about the stack that the caller runs on. 0 if it knew.
+    pub fn pytl_stack_enter(entry: *mut PytlEntry) -> c_int;
+    /// Undoes a `pytl_stack_enter` that returned 1.
+    pub fn pytl_stack_leave(entry: *const PytlEntry);
     /// 1 if the environment variable is set, not empty and not `"0"`.
     pub fn pytl_env_flag(name: *const c_char) -> c_int;
 

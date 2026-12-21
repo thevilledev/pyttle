@@ -1,0 +1,51 @@
+//! What CPython 3.14 and later know about the C stack. They compare the stack pointer with limits kept per thread, to
+//! raise `RecursionError` before the stack overflows and to put off the deallocation of deeply nested containers. The
+//! Rattle build runs on a stack of its own, so each entry point says so for as long as it runs. The rustc build runs
+//! on the thread's stack, and older versions count calls instead: nothing to do for either.
+
+use crate::ffi;
+use crate::python::{BORROWED_STACK, Python};
+use std::ffi::c_int;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by `check_interpreter`, before any other entry point can be called.
+static NEEDED: AtomicBool = AtomicBool::new(false);
+
+/// For a module's init function: CPython 3.11 or later, not free-threaded, and for the Rattle build a version that can
+/// be told about its stack and is not newer than those it was tested on. False with `ImportError` set for any other
+/// interpreter, on which no other function of this crate may be called.
+pub fn check_interpreter(py: Python) -> bool {
+    let _ = py;
+    // SAFETY: the token says that the GIL is held.
+    let state = unsafe { ffi::pytl_check_interpreter(c_int::from(BORROWED_STACK)) };
+    NEEDED.store(state == 1, Ordering::Relaxed);
+    state >= 0
+}
+
+/// Held by an entry point while it runs: CPython knows the stack that the call is on.
+pub struct Known {
+    entered: bool,
+    entry: ffi::PytlEntry,
+}
+
+/// Every entry point holds the result, from before its first C call to after its last one. `callback::enter` and
+/// `class::dealloc` contain it.
+pub fn known() -> Known {
+    let mut known = Known { entered: false, entry: ffi::PytlEntry { outer: [0, 0], known: null_mut(), state: null_mut() } };
+    if NEEDED.load(Ordering::Relaxed) {
+        // SAFETY: an entry point runs with the GIL, on a stack of the Rattle build (`check_interpreter` set NEEDED);
+        // the result is undone in `drop`, on the same thread.
+        known.entered = unsafe { ffi::pytl_stack_enter(&raw mut known.entry) } != 0;
+    }
+    known
+}
+
+impl Drop for Known {
+    fn drop(&mut self) {
+        if self.entered {
+            // SAFETY: what the matching `pytl_stack_enter` stored; the GIL is held at the end of an entry point.
+            unsafe { ffi::pytl_stack_leave(&raw const self.entry) };
+        }
+    }
+}

@@ -6,7 +6,7 @@ files with the Rattle compiler.
 
 You need Linux on x86-64 and:
 
-- Python 3.11 to 3.13 with its headers (`python3-dev` on Debian and Ubuntu),
+- Python 3.11 to 3.15 with its headers (`python3-dev` on Debian and Ubuntu),
 - a Rust toolchain ([rustup](https://rustup.rs)), 1.97 or later,
 - a C compiler named `cc`.
 
@@ -283,7 +283,7 @@ python3 ../pyttle/tools/pyext.py test greeter
 ```
 
 This builds the module, runs the crate's tests, and then checks that the file uses nothing outside Python's stable
-ABI and also imports on Python 3.11 and 3.12, if you have them.
+ABI and also imports on every other Python from 3.11 to 3.15 that you have.
 
 ## 7. The Rattle backend
 

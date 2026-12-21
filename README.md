@@ -86,7 +86,7 @@ The test suite builds and runs this page's code, like all code in the documentat
 
 ## Quick start
 
-You need Linux on x86-64, Python 3.11 to 3.13 with its headers (`python3-dev`), a C compiler as `cc`, and a Rust
+You need Linux on x86-64, Python 3.11 to 3.15 with its headers (`python3-dev`), a C compiler as `cc`, and a Rust
 toolchain (tested with 1.97).
 
 ```sh
@@ -124,7 +124,7 @@ Both backends compile the same sources and must pass the same tests.
 - Exceptions: every builtin you are likely to need, classes of your own, `?` on standard errors.
 - NumPy arrays in and out without copies, through the buffer protocol.
 - Releasing the GIL, Ctrl-C handling, and a guard against runaway recursion between Python and native code.
-- One binary for Python 3.11 to 3.13 (limited API, `abi3`).
+- One binary for Python 3.11 to 3.15 (limited API, `abi3`).
 - Build and test tools that need only Python's standard library, and pytest for the tests.
 
 ## Compared with PyO3

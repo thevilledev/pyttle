@@ -25,8 +25,8 @@ The rustc build is called *shadow* because it follows the Rattle build like one:
 Cargo workspace under `build/shadow`. The code is the same. [Architecture](architecture.md#two-builds-of-one-source)
 explains how one source serves both, and how the results differ.
 
-Both need Linux on x86-64, a C compiler as `cc`, and Python 3.11 to 3.13 with its headers. The Python that runs
-`tools/pyext.py` provides the headers; the module it builds runs on Python 3.11 to 3.13, whichever of them that is.
+Both need Linux on x86-64, a C compiler as `cc`, and Python 3.11 to 3.15 with its headers. The Python that runs
+`tools/pyext.py` provides the headers; the module it builds runs on Python 3.11 to 3.15, whichever of them that is.
 The tools use only Python's standard library.
 
 ## The rustc backend
@@ -98,7 +98,7 @@ Further keys of a crate:
 |---|---|
 | `modules` | Python module names in the file, default the crate's name. The first one names the file; each needs its `PyInit_` function (`pymodule!`). |
 | `csrc` | C files to link. An extension links those of every crate below it, so `pyttle`'s shim needs no mention. |
-| `stack`, `foreign_stack` | Rattle backend: bytes of the module's own stack (16 MiB) and of the part kept for C code (4 MiB). |
+| `stack`, `foreign_stack` | Rattle backend: bytes of the module's own stack (16 MiB; at least 128 KiB) and of the part kept for C code (4 MiB). |
 | `max_lines` | a higher limit for the linter's rule on crate size |
 | `license` | copied into the generated `Cargo.toml` (or once for all crates, in a table `[package]`) |
 
@@ -140,7 +140,7 @@ Run them with `python3` (the two `.sh` files with `sh`). `NAME` is a crate, or a
 | `CC` | the C compiler of the Rattle backend | `cc` |
 
 Two more matter when a module is imported: `PYTTLE_CHECKED=1` turns on [checked mode](guide/memory.md#checked-mode), and
-`PYTTLE_ALLOW_NEWER=1` lets a Rattle-built module load on Python 3.14 or later, which is untested.
+`PYTTLE_ALLOW_NEWER=1` lets a Rattle-built module load on Python 3.16 or later, which is untested.
 
 Setting the three output folders to private ones lets several builds run side by side.
 
@@ -150,7 +150,7 @@ Setting the three output folders to private ones lets several builds run side by
 
 - `test_*.py` in the crate's folder, in its `tests` folder, and in the folder `tests/py/<NAME>` of the workspace;
 - `tests/py/test_abi.py` of this repository: the symbol audit, the import with warnings as errors, and the import on
-  Python 3.11 and 3.12 if they are installed;
+  each `python3.11` to `python3.15` that is installed;
 - `tests/py/test_demo.py`, if the crate has a `demo.py`: it runs and prints what the README beside it shows.
 
 The Python needs pytest, and numpy for the array tests. To test on other Python versions, use `--python`, once for
@@ -160,11 +160,11 @@ each; one that has no pytest borrows that of the running one:
 python3 tools/pyext.py test pydemo                                        # the suite of the framework
 python3 tools/pyext.py test pydemo --backend rattle --checked
 python3 tools/pyext.py test pydemo --no-build --python python3.11         # the same file on another Python
-python3 tools/pyext.py test pydemo examples --python python3.11 --python python3.12
+python3 tools/pyext.py test pydemo examples --python python3.13 --python python3.14 --python python3.15
 python3 -m pytest                                                         # the tests of the tools and of these pages
 ```
 
-`PYTHONS="python3.11 python3.12" sh tools/check.sh` adds these versions to the tests of the extensions.
+`PYTHONS="python3.11 python3.14" sh tools/check.sh` adds these versions to the tests of the extensions.
 
 `test_binding.py` also compares the argument binder with Python's own on random calls, if `hypothesis` is installed.
 

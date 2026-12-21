@@ -9,6 +9,7 @@ use crate::err::{Exc, PyErr, PyResult};
 use crate::ffi;
 use crate::object::PyObject;
 use crate::python::Python;
+use crate::stack;
 use pyttle_ffi::export::{ArrayData, Exportable, Layout, fill_view};
 use std::cell::Cell;
 use std::ffi::{CStr, c_int, c_void};
@@ -72,6 +73,7 @@ extern "C" fn dealloc(object: *mut ffi::PyObject) {
 }
 
 extern "C" fn getbuffer(object: *mut ffi::PyObject, view: *mut ffi::Py_buffer, flags: c_int) -> c_int {
+    let _stack = stack::known();
     // SAFETY: CPython holds the GIL while it asks for a buffer.
     let py = unsafe { Python::assume_gil_acquired() };
     if view.is_null() {
@@ -91,6 +93,7 @@ extern "C" fn getbuffer(object: *mut ffi::PyObject, view: *mut ffi::Py_buffer, f
 }
 
 extern "C" fn releasebuffer(object: *mut ffi::PyObject, _view: *mut ffi::Py_buffer) {
+    let _stack = stack::known();
     // SAFETY: `object` is the live exporter (the view still holds its reference).
     if let Ok(this) = class::payload::<NativeArray>(unsafe { PyObject::borrowed(&object) }) {
         this.exports.set((this.exports.get() - 1).max(0));
@@ -98,6 +101,7 @@ extern "C" fn releasebuffer(object: *mut ffi::PyObject, _view: *mut ffi::Py_buff
 }
 
 extern "C" fn exports(object: *mut ffi::PyObject, _closure: *mut c_void) -> *mut ffi::PyObject {
+    let _stack = stack::known();
     // SAFETY: CPython holds the GIL while it calls a getter.
     let py = unsafe { Python::assume_gil_acquired() };
     // SAFETY: `object` is the live instance of the getter call.

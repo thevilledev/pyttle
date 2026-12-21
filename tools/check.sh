@@ -6,7 +6,7 @@
 #
 # PYTHON names the interpreter (default python3); it needs pytest, and numpy for the array tests. The documentation is
 # always tested on every backend there is. PYTHONS lists further interpreters for the extensions, for example
-# PYTHONS="python3.11 python3.12".
+# PYTHONS="python3.11 python3.14".
 set -eu
 cd "$(dirname "$0")/.."
 python=${PYTHON:-python3}

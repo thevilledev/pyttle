@@ -66,7 +66,7 @@ def test_driver_runs_each_file_and_test_abi(workspace, built_fx):
     assert "tests/py/fx/test_fx.py: ok" in result.stdout
     assert "tests/py/test_abi.py: ok" in result.stdout  # this repository's: every extension gets it
     assert "2 of 2 files passed" in result.stdout
-    others = sum(shutil.which(f"python{version}") is not None for version in ("3.11", "3.12"))
+    others = sum(shutil.which(f"python{version}") is not None for version in ("3.11", "3.12", "3.13", "3.14", "3.15"))
     assert f"{4 + others} passed" in result.stdout  # test_abi.py: skipped only for an interpreter that is missing
 
 

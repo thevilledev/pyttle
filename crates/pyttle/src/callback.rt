@@ -3,9 +3,10 @@
 //!
 //! The re-entrancy depth guard lives here too: every trampoline counts itself in a per-thread
 //! counter for as long as it runs, and a call that would nest deeper than the limit raises `RecursionError`
-//! before any user code runs. CPython 3.12 and later bound such chains themselves (C recursion counting);
-//! 3.11 does not, and a chain Python -> Rattle -> Python -> .. under a high `sys.setrecursionlimit` would
-//! otherwise end in a stack overflow (SIGTRAP on the Rattle build, SIGSEGV on the shadow build).
+//! before any user code runs. CPython 3.12 and later bound such chains themselves (by counting, from 3.14
+//! on by the stack pointer: see `stack`); 3.11 does not, and a chain Python -> Rattle -> Python -> .. under a high
+//! `sys.setrecursionlimit` would otherwise end in a stack overflow (SIGTRAP on the Rattle build, SIGSEGV on the
+//! shadow build).
 
 use crate::checked;
 use crate::conv::PyReturn;
@@ -13,6 +14,7 @@ use crate::err::{Exc, PyErr, PyResult};
 use crate::ffi;
 use crate::names;
 use crate::python::Python;
+use crate::stack;
 use std::cell::Cell;
 use std::ffi::c_int;
 use std::ptr::null_mut;
@@ -30,9 +32,10 @@ thread_local! {
     static DEPTH: Cell<usize> = Cell::new(0);
 }
 
-/// One trampoline's place in the per-thread nesting count; dropping it leaves.
+/// One trampoline's place in the per-thread nesting count, and its word to CPython about the stack it runs on;
+/// dropping it leaves.
 pub struct Entry {
-    _private: (),
+    _stack: stack::Known,
 }
 
 impl Drop for Entry {
@@ -41,8 +44,10 @@ impl Drop for Entry {
     }
 }
 
-/// Enters one more level of native calls on this thread: `RecursionError` when the limit is reached.
+/// Enters one more level of native calls on this thread: `RecursionError` when the limit is reached. A trampoline
+/// written by hand keeps the result for as long as it runs, as those of the macros do.
 pub fn enter() -> PyResult<Entry> {
+    let known = stack::known();
     let limit = DEPTH_LIMIT.load(Ordering::Relaxed);
     DEPTH.with(|depth| {
         let now = depth.get();
@@ -51,7 +56,7 @@ pub fn enter() -> PyResult<Entry> {
             return Err(PyErr::new(Exc::RecursionError, message));
         }
         depth.set(now.saturating_add(1));
-        Ok(Entry { _private: () })
+        Ok(Entry { _stack: known })
     })
 }
 

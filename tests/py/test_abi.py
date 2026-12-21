@@ -1,4 +1,4 @@
-"""ABI of a built extension: symbol audit, strict imports, older interpreters.
+"""ABI of a built extension: symbol audit, strict imports, other interpreters.
 
 tools/pyext.py test runs this file for every extension, also for those of other workspaces. It checks the module
 of PYEXT_NAME (default pydemo) of the workspace PYEXT_WORKSPACE (default this repository) on PYEXT_BACKEND
@@ -54,13 +54,15 @@ def test_import_in_dev_mode():
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("version", ["3.11", "3.12"])
-def test_same_file_on_older_interpreters(version):
+@pytest.mark.parametrize("version", ["3.11", "3.12", "3.13", "3.14", "3.15"])
+def test_same_file_on_every_interpreter(version):
     python = shutil.which(f"python{version}")
     if python is None:
         pytest.skip(f"python{version} is not installed")
     result = run(python, code=f"import {MODULE}; print({MODULE}.__name__)")
     if result.returncode != 0 and "umpy" in result.stderr.strip().split("\n")[-1]:
         pytest.skip(f"{MODULE} needs numpy, which {python} does not have")
+    if "needs CPython 3.14.1 or later" in result.stderr:
+        pytest.skip(f"{python} is 3.14.0")
     assert result.returncode == 0, result.stderr
     assert result.stdout.split() == [MODULE]

@@ -37,7 +37,7 @@ know PyO3.
 | Enums as classes, `#[pyo3(get, set)]`, derives | Not supported. |
 | `Python::attach` / `with_gil` from any thread | Threads that Rattle starts never touch Python. The GIL can be released and taken back by the thread that holds it. |
 | async, coroutines | Not supported. |
-| The CPython API | 134 functions of the limited API, listed in `crates/pyttle/api/api.txt`. No data symbols and no variadic functions; a C shim of 14 functions does what needs them. |
-| Interpreters | CPython 3.11 to 3.13 with the GIL. No free-threaded build, no sub-interpreters (single-phase init), no PyPy. |
+| The CPython API | 134 functions of the limited API, listed in `crates/pyttle/api/api.txt`. No data symbols and no variadic functions; a C shim of 17 functions does what needs them. |
+| Interpreters | CPython 3.11 to 3.15 with the GIL (the Rattle build: not 3.14.0). No free-threaded build, no `abi3t`, no sub-interpreters (single-phase init), no PyPy. |
 | Platforms | Linux on x86-64. |
 | Safety | PyO3 ties references to the GIL with lifetimes. Here the token has no lifetime; `PyObject` and `Python` are not `Send`, which keeps them out of `allow_threads`. |

@@ -283,6 +283,7 @@ pyfunctions! {
 
 /// METH_O with a bound `self`: returns `(self, argument)`.
 extern "C" fn pair_o(slf: *mut ffi::PyObject, argument: *mut ffi::PyObject) -> *mut ffi::PyObject {
+    let _stack = pyttle::stack::known();
     // SAFETY: CPython holds the GIL while it calls a builtin function.
     let py = unsafe { Python::assume_gil_acquired() };
     // SAFETY: the bound self and the argument are live for the call.
@@ -292,6 +293,7 @@ extern "C" fn pair_o(slf: *mut ffi::PyObject, argument: *mut ffi::PyObject) -> *
 
 /// METH_FASTCALL without keywords: the number of arguments.
 extern "C" fn count_fast(slf: *mut ffi::PyObject, args: *const *mut ffi::PyObject, nargs: isize) -> *mut ffi::PyObject {
+    let _stack = pyttle::stack::known();
     let _ = (slf, args);
     // SAFETY: CPython holds the GIL while it calls a builtin function.
     let py = unsafe { Python::assume_gil_acquired() };

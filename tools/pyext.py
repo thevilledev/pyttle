@@ -46,8 +46,10 @@ BINDING_MACROS = ("pyfunctions", "pyclass", "pymethods")
 # Symbols the abi audit accepts besides api.txt and the abi.txt files: the shims' own data and calls.
 SHIM_DATA = {"_Py_NoneStruct", "_Py_TrueStruct", "_Py_FalseStruct", "_Py_NotImplementedStruct", "_Py_EllipsisObject", "Py_Version"}
 SHIM_IMPORTS = {"PyModule_Create2", "PyType_GetSlot", "PyType_GenericAlloc", "PyErr_NoMemory", "PyEval_SaveThread",
-                "PyEval_RestoreThread", "Py_DecRef",}
-WEAK = {"Py_IsFinalizing", "_Py_IsFinalizing", "PyGILState_Check"}
+                "PyEval_RestoreThread", "Py_DecRef", "PyThreadState_Get", "PyInterpreterState_Get",
+                "PyInterpreterState_GetDict", "PySys_GetObject"}
+WEAK = {"Py_IsFinalizing", "_Py_IsFinalizing", "PyGILState_Check", "PyUnstable_ThreadState_SetStackProtection",
+        "PyUnstable_ThreadState_ResetStackProtection"}
 DATA_PATTERN = re.compile(r"PyExc_\w+|Py\w*_Type")
 PYTEST_PACKAGES = ["pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments", "py.py"]
 
