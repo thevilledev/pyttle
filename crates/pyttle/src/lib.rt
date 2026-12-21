@@ -1,0 +1,47 @@
+#![dialect(Rust)]
+//! pyttle: CPython bindings for Rattle, on the limited API of CPython 3.11 (one `.abi3.so` runs on
+//! 3.11 to 3.13).
+//!
+//! Layers, bottom up: `ffi` (the imported C-API functions, the C shim `csrc/pyshim.c`, struct mirrors);
+//! `Python`, `PyObject` and the typed wrappers (owned and borrowed references); `PyErr` and the exception
+//! cells; conversions; `module` and `class`, the runtime that the macros and hand-written bindings build on.
+//! User guide: docs/guide. Rules that every file keeps: no panic on anything Python can pass, raw pointers
+//! only across the boundary, function pointers become `void *` only through the shim's identity imports.
+#![allow(clippy::missing_safety_doc, clippy::new_without_default, clippy::len_without_is_empty)]
+
+pub mod ffi;
+
+pub mod args;
+pub mod buffer;
+pub mod callback;
+pub mod checked;
+pub mod class;
+pub mod conv;
+pub mod err;
+mod macros;
+pub mod module;
+pub mod names;
+pub mod object;
+pub mod python;
+pub mod types;
+
+pub use buffer::{Bool8, Dtype, Element, Exportable, NativeArray, ObjectSlot, PyBuffer, PyBufferMut, RawBuffer};
+pub use class::{ClassSpec, CompareOp, MutableClass, PyClass, PyRef, PyRefMut, TypeCell};
+pub use conv::{FromPyObject, IntoPyObject, ListItem, PyReturn, SeqItem};
+pub use err::{Exc, ExcCell, PyErr, PyResult};
+pub use object::PyObject;
+pub use python::Python;
+pub use args::{VarArgs, VarKwargs};
+pub use types::{ObjCell, PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyModule, PySet, PySlice, PyTuple, PyType, SliceIndices};
+
+/// The names a binding crate usually needs: `use pyttle::prelude::*;`.
+pub mod prelude {
+    pub use crate::buffer::{Bool8, Dtype, Element, Exportable, NativeArray, ObjectSlot, PyBuffer, PyBufferMut, RawBuffer};
+    pub use crate::class::{ClassSpec, CompareOp, MutableClass, PyClass, PyRef, PyRefMut, TypeCell};
+    pub use crate::conv::{FromPyObject, IntoPyObject, ListItem, PyReturn, SeqItem};
+    pub use crate::err::{Exc, ExcCell, PyErr, PyResult};
+    pub use crate::object::PyObject;
+    pub use crate::python::Python;
+    pub use crate::args::{VarArgs, VarKwargs};
+    pub use crate::types::{ObjCell, PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyModule, PySet, PySlice, PyTuple, PyType, SliceIndices};
+}

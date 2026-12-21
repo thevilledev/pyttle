@@ -1,0 +1,9 @@
+# What npshim.c imports from CPython (format: crates/pyttle/api/api.txt). tools/pyapi_gen.py checks the list against
+# the headers; `tools/pyext.py abi` accepts these symbols in the built file.
+rc|void|Py_DecRef|PyObject *o|o: *mut PyObject||NULL-safe
+err|void|PyErr_SetString|PyObject *type, const char *message|ty: *mut PyObject, message: *const c_char||
+err|void|PyErr_Clear|void|||
+err|PyObject *|PyErr_NoMemory|void||*mut PyObject|always NULL
+obj|PyObject *|PyObject_GetAttrString|PyObject *o, const char *attr_name|o: *mut PyObject, attr_name: *const c_char|*mut PyObject|
+mod|PyObject *|PyImport_ImportModule|const char *name|name: *const c_char|*mut PyObject|
+cap|void *|PyCapsule_GetPointer|PyObject *capsule, const char *name|capsule: *mut PyObject, name: *const c_char|*mut c_void|

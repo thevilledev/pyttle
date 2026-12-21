@@ -1,0 +1,87 @@
+// lint-case: profile=binding kind=pyext
+//! Trait plumbing of a binding crate: delegation through type parameters is not recursion.
+
+use std::ffi::c_void;
+
+pub struct PyObject(*mut c_void);
+pub struct PyErr;
+
+pub trait FromPy: Sized {
+    fn extract(object: &PyObject) -> Result<Self, PyErr>;
+}
+
+pub trait IntoPy {
+    fn into_py(self) -> Result<PyObject, PyErr>;
+}
+
+unsafe extern "C" {
+    fn pyshim_none() -> *mut c_void;
+    fn pyshim_is_none(object: *mut c_void) -> i32;
+}
+
+impl PyObject {
+    pub fn none() -> PyObject {
+        // SAFETY: returns a borrowed pointer to the None singleton.
+        PyObject(unsafe { pyshim_none() })
+    }
+
+    pub fn is_none(&self) -> bool {
+        // SAFETY: self holds a live object.
+        unsafe { pyshim_is_none(self.0) != 0 }
+    }
+
+    pub fn extract<T: FromPy>(&self) -> Result<T, PyErr> {
+        T::extract(self)
+    }
+}
+
+impl FromPy for i64 {
+    fn extract(_object: &PyObject) -> Result<i64, PyErr> {
+        Err(PyErr)
+    }
+}
+
+impl<T: FromPy> FromPy for Option<T> {
+    fn extract(object: &PyObject) -> Result<Option<T>, PyErr> {
+        if object.is_none() { Ok(None) } else { Ok(Some(T::extract(object)?)) }
+    }
+}
+
+impl IntoPy for PyObject {
+    fn into_py(self) -> Result<PyObject, PyErr> {
+        Ok(self)
+    }
+}
+
+impl<T: IntoPy> IntoPy for Option<T> {
+    fn into_py(self) -> Result<PyObject, PyErr> {
+        match self {
+            Some(value) => value.into_py(),
+            None => Ok(PyObject::none()),
+        }
+    }
+}
+
+impl<T: IntoPy> IntoPy for Vec<T> {
+    fn into_py(self) -> Result<PyObject, PyErr> {
+        let mut last = PyObject::none();
+        for item in self {
+            last = item.into_py()?;
+        }
+        Ok(last)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyInit_demo() -> *mut c_void {
+    PyObject::none().0
+}
+
+/// Same names as functions of another crate and of a macro-written glue module: not calls to themselves.
+pub fn warn(message: &str) -> Result<(), PyErr> {
+    pyttle::err::warn(message)
+}
+
+pub fn register() -> Result<(), PyErr> {
+    demo_fns::register()
+}

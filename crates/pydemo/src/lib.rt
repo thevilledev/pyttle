@@ -1,0 +1,41 @@
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+//! pydemo: the test extension of pyttle. Every feature of the framework has a function or class here and a
+//! test in `tests/py/pydemo/`. One source file per area: `basics` (module, errors, object protocol),
+//! `functions` (conversions and argument binding), `point` (classes), `arrays` (buffers), `shapes` (macro
+//! corner cases), `threads` (GIL release, signals, stack), `counter` (mutable classes), `extras` and `holders`
+//! (maps and sets, wrappers, `*args`/`**kwargs`, signatures, GC).
+
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+mod arrays;
+mod basics;
+mod counter;
+mod extras;
+mod functions;
+mod holders;
+mod point;
+mod shapes;
+mod threads;
+
+use pyttle::{PyModule, PyResult, Python, pymodule};
+
+fn pydemo_init(py: Python, module: &PyModule) -> PyResult<()> {
+    basics::register(py, module)?;
+    functions::register(py, module)?;
+    point::register(py, module)?;
+    arrays::register(py, module)?;
+    shapes::register(py, module)?;
+    threads::register(py, module)?;
+    counter::register(py, module)?;
+    extras::register(py, module)?;
+    holders::register(py, module)?;
+    Ok(())
+}
+
+pymodule!(PyInit_pydemo, "pydemo", "The pyttle demo module.", pydemo_init);
+
+// A second module in the same shared object, loaded with importlib's ExtensionFileLoader.
+pymodule!(PyInit_pydemo2, "pydemo2", "A second module of the pydemo shared object.", basics::init_second);

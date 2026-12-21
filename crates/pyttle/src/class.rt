@@ -1,0 +1,87 @@
+//! Classes: Rattle values inside Python objects.
+//!
+//! Every instance has the layout `ffi::PytlInstance` (48 bytes): the object head, then the pointer to the
+//! boxed Rattle value at offset 16, a borrow flag, the weak-reference list and the instance dict. The layout
+//! is the same for every class, so `basicsize` and the offsets are constants and element loops can reach a
+//! value with one type-pointer comparison and one load (`payload_unchecked`).
+//!
+//! `ClassSpec` (spec.rt) describes a class; `create_type` (create.rt) turns it into a heap type with
+//! `PyType_FromSpecWithBases`; instance.rt allocates, checks, reads and frees instances. `pyclass!` is only
+//! the usual front end of these: a binding crate may fill a `ClassSpec` by hand (immutable types, members,
+//! extra slots, a base type).
+
+mod create;
+mod instance;
+mod spec;
+
+pub use create::create_type;
+pub use instance::{borrow, borrow_mut, class_receiver, dealloc, is_instance, new_instance, new_instance_of, payload, payload_unchecked};
+pub use pyttle_ffi::borrow::{PyRef, PyRefMut};
+pub use pyttle_ffi::compare::CompareOp;
+pub use spec::ClassSpec;
+
+use crate::err::PyResult;
+use crate::ffi;
+use crate::python::Python;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+/// The type object of one class, created on first use. Once set it owns one reference forever (types are
+/// never released: the shared object is never unloaded).
+pub struct TypeCell {
+    pointer: AtomicPtr<ffi::PyTypeObject>,
+    /// The class's spec had `mutable`: its value is reached only through `PyRef` / `PyRefMut`.
+    mutable: AtomicBool,
+}
+
+impl TypeCell {
+    pub const fn new() -> TypeCell {
+        TypeCell { pointer: AtomicPtr::new(null_mut()), mutable: AtomicBool::new(false) }
+    }
+
+    /// The type, borrowed, or null before it is created.
+    pub fn get(&self) -> *mut ffi::PyTypeObject {
+        self.pointer.load(Ordering::Acquire)
+    }
+
+    /// True once the type of a `mutable` class exists.
+    pub fn is_mutable(&self) -> bool {
+        self.mutable.load(Ordering::Acquire)
+    }
+}
+
+/// A Rattle type that has a Python class. `pyclass!` implements it; a binding crate may implement it by hand
+/// with a `ClassSpec` it fills itself.
+pub trait PyClass: Sized {
+    /// The cell that holds the class's type object (one `static` per class).
+    fn type_cell() -> &'static TypeCell;
+
+    /// Describes the class. Called once, when the type is created.
+    fn class_spec() -> ClassSpec;
+
+    /// The type object, created on first use. Borrowed and valid forever.
+    fn type_object(py: Python) -> PyResult<*mut ffi::PyTypeObject> {
+        let cell = Self::type_cell();
+        let made = cell.get();
+        if !made.is_null() {
+            return Ok(made);
+        }
+        let spec = Self::class_spec();
+        let mutable = spec.mutable;
+        let created = create_type(py, spec)?;
+        // Creating a type can run Python code (`__init_subclass__` of a base, the dunder pass), which may
+        // have created and stored the type already; the first one stays.
+        let raced = cell.get();
+        if !raced.is_null() {
+            return Ok(raced);
+        }
+        let pointer = created.into_ptr() as *mut ffi::PyTypeObject;
+        cell.mutable.store(mutable, Ordering::Release);
+        cell.pointer.store(pointer, Ordering::Release);
+        Ok(pointer)
+    }
+}
+
+/// A class whose methods may take `&mut self` (`pyclass!` flag `mutable`). A class implemented by hand sets
+/// `ClassSpec::mutable` too; `borrow_mut` refuses a class whose type was not made from such a spec.
+pub trait MutableClass: PyClass {}

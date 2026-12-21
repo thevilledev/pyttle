@@ -1,0 +1,51 @@
+// lint-case: profile=base
+#![dialect(Rust)]
+//! A base-profile crate root: subset rules only; "unwrap() in a string" and comments are not code.
+
+use std::fmt::Write;
+
+/// Writes `x` the way the tools expect; never `.unwrap()` here (that is a doc comment).
+pub fn show(x: u32) -> String {
+    let mut out = String::new();
+    if write!(out, "{x}").is_err() {
+        return String::from("?");
+    }
+    let raw = r#"panic!("inside a raw string")"#;
+    let ch = '"';
+    out.push(ch);
+    out.push_str(&raw[..0]);
+    out
+}
+
+pub fn lifetimes<'a>(a: &'a str, _b: &'a str) -> &'a str {
+    a
+}
+
+/// `&'static mut T` is a reference type, not a `static mut` item.
+pub fn leak_all(v: Vec<u32>) -> &'static mut [u32] {
+    let x: &'static mut [u32] = v.leak();
+    x
+}
+
+pub struct Slot {
+    pub data: Option<&'static mut [u8]>,
+    pub text: &'static str,
+}
+
+static NAME: &str = "base";
+
+pub struct Args {
+    n: usize,
+}
+
+impl Args {
+    /// Not Option's `expect`: two arguments, and it returns an error instead of aborting.
+    pub fn expect(&self, n: usize, message: &str) -> Result<(), String> {
+        if self.n == n { Ok(()) } else { Err(String::from(message)) }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        self.expect(2, "Expected 2 arguments")?;
+        self.expect(3, "three")
+    }
+}

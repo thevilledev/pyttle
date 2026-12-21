@@ -1,0 +1,383 @@
+//! `__pyt_methods!`: the tt-muncher behind `pyclass!` and `pymethods!`. It gathers the methods verbatim (for
+//! `impl T`), one trampoline per method and one builder call per method, then writes the glue module. Rules are
+//! tried in order: the markers, then the native slots (`__repr__`, `__str__`, `__hash__`, `__richcmp__`; each may
+//! take `py: Python` as its last parameter), then every other method, `&mut self` before `&self`. A slot method
+//! written with other extra parameters falls through to the ordinary rules and becomes a generic special method.
+//! `&self` reaches the value through a shared borrow (`class::borrow`), `&mut self` through
+//! the exclusive borrow of a mutable class (`class::borrow_mut`).
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_methods {
+    // Every method of a `pymethods!` block is read.
+    ([$T:ident $glue:ident $spec:ident @extend] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]) => {
+        impl $T {
+            $($item)*
+        }
+
+        #[allow(non_snake_case, unused_mut, unused_variables, clippy::all)]
+        mod $glue {
+            use super::*;
+
+            $($tramp)*
+
+            /// Adds this block's methods to the class's spec (`extends [..]` of `pyclass!`).
+            pub fn __pyt_extend($spec: &mut $crate::ClassSpec) {
+                $($fill)*
+            }
+        }
+    };
+
+    // Every method of the class is read.
+    (
+        [$T:ident $glue:ident $spec:ident [$pyname:expr] [$classdoc:expr] [$($flag:ident)*] [$($ext:ident)*]]
+        [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+    ) => {
+        impl $T {
+            $($item)*
+        }
+
+        #[allow(non_snake_case, unused_mut, unused_variables, clippy::all)]
+        mod $glue {
+            use super::*;
+
+            pub static __PYT_TYPE: $crate::TypeCell = $crate::TypeCell::new();
+
+            pub extern "C" fn __pyt_dealloc(__pyt_object: *mut $crate::ffi::PyObject) {
+                // SAFETY: CPython calls tp_dealloc once, for an instance of this class with no reference left.
+                unsafe { $crate::class::dealloc::<$T>(__pyt_object) }
+            }
+
+            $($tramp)*
+
+            pub fn __pyt_spec() -> $crate::ClassSpec {
+                let mut $spec = $crate::ClassSpec::new($pyname, $classdoc, self::__pyt_dealloc);
+                $($crate::__pyt_class_flag!($spec $flag);)*
+                $($fill)*
+                $(super::$ext::__pyt_extend(&mut $spec);)*
+                $spec
+            }
+        }
+    };
+
+    // #[new]
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        #[new]
+        fn $name:ident($($a:ident : $t:ty $(= $d:expr)?),* $(,)?) -> $ret:ty $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn $name($($a: $t),*) -> $ret $body]
+            [$($tramp)*
+                pub extern "C" fn $name(
+                    __pyt_subtype: *mut $crate::ffi::PyTypeObject,
+                    __pyt_args: *mut $crate::ffi::PyObject,
+                    __pyt_kwargs: *mut $crate::ffi::PyObject,
+                ) -> *mut $crate::ffi::PyObject {
+                    $crate::__pyt_enter!(__pyt_py __pyt_entry $crate::callback::fail);
+                    let __pyt_specs = $crate::__pyt_specs!(stringify!($T); $($a: $t $(= $d)?),*);
+                    let mut __pyt_rest = $crate::args::Rest::new();
+                    let mut __pyt_slots = [$crate::args::EMPTY $(, $crate::__pyt_null!($a))*];
+                    // SAFETY: a tuple and a dict or null, as CPython passes them to tp_new; `__pyt_rest`
+                    // lives as long as the slots.
+                    if let Err(__pyt_error) = unsafe { $crate::args::bind_tuple_dict_rest(&__pyt_specs, __pyt_args, __pyt_kwargs, &mut __pyt_slots, &mut __pyt_rest) } {
+                        return $crate::callback::fail(__pyt_py, __pyt_error);
+                    }
+                    match $crate::__pyt_call!([__pyt_slots __pyt_specs] [] ($($a: $t $(= $d)?),*) $T::$name) {
+                        // SAFETY: `__pyt_subtype` is the type object CPython passed to tp_new.
+                        Ok(Ok(__pyt_value)) => $crate::callback::ret(__pyt_py, unsafe { $crate::class::new_instance::<$T>(__pyt_py, __pyt_subtype, __pyt_value) }),
+                        Ok(Err(__pyt_error)) => $crate::callback::fail(__pyt_py, $crate::callback::into_err(__pyt_error)),
+                        Err(__pyt_error) => $crate::callback::fail(__pyt_py, __pyt_error),
+                    }
+                }
+            ]
+            [$($fill)*
+                $spec.set_new(self::$name);
+                $spec.doc = $crate::args::signed_class_doc(
+                    $spec.name,
+                    &$crate::__pyt_specs!(stringify!($T); $($a: $t $(= $d)?),*),
+                    &[None $(, $crate::__pyt_default_text!($($d)?))*],
+                    $spec.doc,
+                );
+            ]
+            $($rest)*
+        }
+    };
+
+    // #[getter]
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        #[getter]
+        fn $name:ident(& $slf:tt $(, $py:ident : Python)? $(,)?) -> $ret:ty $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn $name(&$slf $(, $py: $crate::Python)?) -> $ret $body]
+            [$($tramp)*
+                pub extern "C" fn $name(__pyt_slf: *mut $crate::ffi::PyObject, __pyt_closure: *mut $crate::ffi::c_void) -> *mut $crate::ffi::PyObject {
+                    $crate::__pyt_enter!(__pyt_py __pyt_entry $crate::callback::fail);
+                    // SAFETY: `__pyt_slf` is the live instance the getter was called on.
+                    match $crate::args::slot_entry(__pyt_py, stringify!($name)).and_then(|_| $crate::class::borrow::<$T>(unsafe { $crate::PyObject::borrowed(&__pyt_slf) })) {
+                        Ok(__pyt_this) => $crate::callback::ret(__pyt_py, $T::$name(&*__pyt_this $(, $crate::__pyt_pass!($py __pyt_py))?)),
+                        Err(__pyt_error) => $crate::callback::fail(__pyt_py, __pyt_error),
+                    }
+                }
+            ]
+            [$($fill)* $spec.getter(concat!(stringify!($name), "\0"), concat!($($doc, "\n",)* "\0"), self::$name);]
+            $($rest)*
+        }
+    };
+
+    // #[staticmethod]
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        #[staticmethod]
+        fn $name:ident($($a:ident : $t:ty $(= $d:expr)?),* $(,)?) $(-> $ret:ty)? $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn $name($($a: $t),*) $(-> $ret)? $body]
+            [$($tramp)* $crate::__pyt_fastcall_fn!($name static ($($a: $t $(= $d)?),*) $T::$name);]
+            [$($fill)* $spec.method(concat!(stringify!($name), "\0"), $crate::__pyt_signed!(stringify!($name), "", [$($doc)*] ($($a: $t $(= $d)?),*)), $crate::ffi::METH_STATIC, self::$name);]
+            $($rest)*
+        }
+    };
+
+    // #[setter] on `&mut self` (a mutable class) or `&self` (a frozen class with interior mutability).
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        #[setter]
+        fn $name:ident(&mut $slf:tt, $v:ident : $t:ty $(,)?) -> $ret:ty $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn $name(&mut $slf, $v: $t) -> $ret $body]
+            [$($tramp)* $crate::__pyt_setter!($T $name borrow_mut $t);]
+            [$($fill)* $spec.setter_doc(concat!(stringify!($name), "\0"), concat!($($doc, "\n",)* "\0"), self::$name);]
+            $($rest)*
+        }
+    };
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        #[setter]
+        fn $name:ident(& $slf:tt, $v:ident : $t:ty $(,)?) -> $ret:ty $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn $name(&$slf, $v: $t) -> $ret $body]
+            [$($tramp)* $crate::__pyt_setter!($T $name borrow $t);]
+            [$($fill)* $spec.setter_doc(concat!(stringify!($name), "\0"), concat!($($doc, "\n",)* "\0"), self::$name);]
+            $($rest)*
+        }
+    };
+
+    // #[classmethod]: the first parameter receives the class it was called through (`&PyObject`).
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        #[classmethod]
+        fn $name:ident($cls:ident : $ct:ty $(, $a:ident : $t:ty $(= $d:expr)?)* $(,)?) $(-> $ret:ty)? $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn $name($cls: $ct $(, $a: $t)*) $(-> $ret)? $body]
+            [$($tramp)* $crate::__pyt_fastcall_fn!($name class $T ($($a: $t $(= $d)?),*));]
+            [$($fill)* $spec.method(concat!(stringify!($name), "\0"), $crate::__pyt_signed!(stringify!($name), "$type", [$($doc)*] ($($a: $t $(= $d)?),*)), $crate::ffi::METH_CLASS, self::$name);]
+            $($rest)*
+        }
+    };
+
+    // __repr__ and __str__: native slots.
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        fn __repr__(& $slf:tt $(, $py:ident : Python)? $(,)?) -> $ret:ty $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn __repr__(&$slf $(, $py: $crate::Python)?) -> $ret $body]
+            [$($tramp)* $crate::__pyt_unary!($T __repr__ [$($py)?]);]
+            [$($fill)* $spec.set_repr(self::__repr__);]
+            $($rest)*
+        }
+    };
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        fn __str__(& $slf:tt $(, $py:ident : Python)? $(,)?) -> $ret:ty $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn __str__(&$slf $(, $py: $crate::Python)?) -> $ret $body]
+            [$($tramp)* $crate::__pyt_unary!($T __str__ [$($py)?]);]
+            [$($fill)* $spec.set_str(self::__str__);]
+            $($rest)*
+        }
+    };
+
+    // __hash__
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        fn __hash__(& $slf:tt $(, $py:ident : Python)? $(,)?) -> $ret:ty $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn __hash__(&$slf $(, $py: $crate::Python)?) -> $ret $body]
+            [$($tramp)*
+                pub extern "C" fn __hash__(__pyt_slf: *mut $crate::ffi::PyObject) -> isize {
+                    $crate::__pyt_enter!(__pyt_py __pyt_entry $crate::callback::fail_hash);
+                    // SAFETY: `__pyt_slf` is the live object being hashed.
+                    let __pyt_this = $crate::args::slot_entry(__pyt_py, "__hash__").and_then(|_| $crate::class::borrow::<$T>(unsafe { $crate::PyObject::borrowed(&__pyt_slf) }));
+                    $crate::callback::ret_hash(__pyt_py, __pyt_this.and_then(|__pyt_this| $crate::callback::into_result($T::__hash__(&*__pyt_this $(, $crate::__pyt_pass!($py __pyt_py))?))))
+                }
+            ]
+            [$($fill)* $spec.set_hash(self::__hash__);]
+            $($rest)*
+        }
+    };
+
+    // __richcmp__
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        fn __richcmp__(& $slf:tt, $other:ident : $ot:ty, $op:ident : $opt:ty $(, $py:ident : Python)? $(,)?) -> $ret:ty $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn __richcmp__(&$slf, $other: $ot, $op: $opt $(, $py: $crate::Python)?) -> $ret $body]
+            [$($tramp)*
+                pub extern "C" fn __richcmp__(
+                    __pyt_slf: *mut $crate::ffi::PyObject,
+                    __pyt_other: *mut $crate::ffi::PyObject,
+                    __pyt_op: $crate::ffi::c_int,
+                ) -> *mut $crate::ffi::PyObject {
+                    $crate::__pyt_enter!(__pyt_py __pyt_entry $crate::callback::fail);
+                    if let Err(__pyt_error) = $crate::args::slot_entry(__pyt_py, "__richcmp__") {
+                        return $crate::callback::fail(__pyt_py, __pyt_error);
+                    }
+                    // SAFETY: `__pyt_slf` and `__pyt_other` are live operands.
+                    let __pyt_this = match $crate::class::borrow::<$T>(unsafe { $crate::PyObject::borrowed(&__pyt_slf) }) {
+                        Ok(__pyt_this) => __pyt_this,
+                        // An instance that is mutably borrowed (or not initialized) raises; the left operand of
+                        // a reflected comparison may be anything.
+                        // SAFETY: as above.
+                        Err(__pyt_error) if $crate::class::is_instance::<$T>(unsafe { $crate::PyObject::borrowed(&__pyt_slf) }) => return $crate::callback::fail(__pyt_py, __pyt_error),
+                        Err(_) => return __pyt_py.not_implemented().into_ptr(),
+                    };
+                    // SAFETY: as above.
+                    let $other: $ot = match <$ot as $crate::FromPyObject>::extract(unsafe { $crate::PyObject::borrowed(&__pyt_other) }) {
+                        Ok(__pyt_value) => __pyt_value,
+                        Err(__pyt_error) => return $crate::callback::fail_operand(__pyt_py, __pyt_error),
+                    };
+                    match $crate::CompareOp::from_raw(__pyt_op) {
+                        Some(__pyt_op) => $crate::callback::ret(__pyt_py, $T::__richcmp__(&*__pyt_this, $other, __pyt_op $(, $crate::__pyt_pass!($py __pyt_py))?)),
+                        None => __pyt_py.not_implemented().into_ptr(),
+                    }
+                }
+            ]
+            [$($fill)* $spec.set_richcmp(self::__richcmp__);]
+            $($rest)*
+        }
+    };
+
+    // An ordinary method (and every special method without a rule above): `&mut self`, then `&self`.
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        fn $name:ident(&mut $slf:tt $(, $a:ident : $t:ty $(= $d:expr)?)* $(,)?) $(-> $ret:ty)? $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn $name(&mut $slf $(, $a: $t)*) $(-> $ret)? $body]
+            [$($tramp)* $crate::__pyt_fastcall_fn!($name borrow_mut $T ($($a: $t $(= $d)?),*));]
+            [$($fill)* $spec.method(concat!(stringify!($name), "\0"), $crate::__pyt_signed!(stringify!($name), "$self", [$($doc)*] ($($a: $t $(= $d)?),*)), 0, self::$name);]
+            $($rest)*
+        }
+    };
+    (
+        [$T:ident $glue:ident $spec:ident $($head:tt)*] [$($item:tt)*] [$($tramp:tt)*] [$($fill:tt)*]
+        $(#[doc = $doc:literal])*
+        fn $name:ident(& $slf:tt $(, $a:ident : $t:ty $(= $d:expr)?)* $(,)?) $(-> $ret:ty)? $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_methods! {
+            [$T $glue $spec $($head)*]
+            [$($item)* $(#[doc = $doc])* fn $name(&$slf $(, $a: $t)*) $(-> $ret)? $body]
+            [$($tramp)* $crate::__pyt_fastcall_fn!($name borrow $T ($($a: $t $(= $d)?),*));]
+            [$($fill)* $spec.method(concat!(stringify!($name), "\0"), $crate::__pyt_signed!(stringify!($name), "$self", [$($doc)*] ($($a: $t $(= $d)?),*)), 0, self::$name);]
+            $($rest)*
+        }
+    };
+}
+
+/// The trampoline of a property setter (`setter` slot): deleting raises `AttributeError`; the value is
+/// converted first, then the receiver is borrowed (`borrow_mut` or `borrow`) for the call.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_setter {
+    ($T:ident $name:ident $mode:ident $t:ty) => {
+        pub extern "C" fn $name(
+            __pyt_slf: *mut $crate::ffi::PyObject,
+            __pyt_value: *mut $crate::ffi::PyObject,
+            __pyt_closure: *mut $crate::ffi::c_void,
+        ) -> $crate::ffi::c_int {
+            $crate::__pyt_enter!(__pyt_py __pyt_entry $crate::callback::fail_int);
+            if let Err(__pyt_error) = $crate::args::slot_entry(__pyt_py, stringify!($name)) {
+                return $crate::callback::ret_int(__pyt_py, Err(__pyt_error));
+            }
+            if __pyt_value.is_null() {
+                return $crate::callback::ret_int(__pyt_py, Err($crate::PyErr::new($crate::Exc::AttributeError, "cannot delete attribute")));
+            }
+            // SAFETY: a live value, borrowed for the call.
+            let __pyt_result = match <$t as $crate::FromPyObject>::extract(unsafe { $crate::PyObject::borrowed(&__pyt_value) }) {
+                Err(__pyt_error) => Err(__pyt_error),
+                Ok(__pyt_converted) => match $crate::__pyt_this!($mode $T __pyt_slf) {
+                    Ok(mut __pyt_this) => $crate::callback::into_result($T::$name($crate::__pyt_recv!($mode __pyt_this), __pyt_converted)),
+                    Err(__pyt_error) => Err(__pyt_error),
+                },
+            };
+            $crate::callback::ret_int(__pyt_py, __pyt_result)
+        }
+    };
+}
+
+/// The trampoline of a native unary slot (`tp_repr`, `tp_str`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_unary {
+    ($T:ident $name:ident [$($py:ident)?]) => {
+        pub extern "C" fn $name(__pyt_slf: *mut $crate::ffi::PyObject) -> *mut $crate::ffi::PyObject {
+            $crate::__pyt_enter!(__pyt_py __pyt_entry $crate::callback::fail);
+            // SAFETY: `__pyt_slf` is the live object of the slot call.
+            match $crate::args::slot_entry(__pyt_py, stringify!($name)).and_then(|_| $crate::class::borrow::<$T>(unsafe { $crate::PyObject::borrowed(&__pyt_slf) })) {
+                Ok(__pyt_this) => $crate::callback::ret(__pyt_py, $T::$name(&*__pyt_this $(, $crate::__pyt_pass!($py __pyt_py))?)),
+                Err(__pyt_error) => $crate::callback::fail(__pyt_py, __pyt_error),
+            }
+        }
+    };
+}
+
+/// The GIL token of a trampoline, in place of a slot method's `py: Python` parameter.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_pass {
+    ($parameter:ident $token:ident) => { $token };
+}

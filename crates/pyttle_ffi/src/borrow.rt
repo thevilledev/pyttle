@@ -1,0 +1,98 @@
+//! The borrow flag of mutable classes: `PyRef` and `PyRefMut`, guards over the value of an
+//! instance that count themselves in `PytlInstance::borrow` (0 free, n > 0 shared borrows, -1 exclusive) and
+//! restore it when dropped. Taking one is `pyttle::class::borrow` / `borrow_mut`, which check the type
+//! first; this file has only the flag arithmetic, which is plain data over the instance layout.
+//!
+//! The flag is touched only with the GIL held, so plain loads and stores are enough.
+
+use crate::PytlInstance;
+use std::ops::{Deref, DerefMut};
+
+/// A shared borrow of an instance's value; dereferences to `&T`.
+pub struct PyRef<'a, T> {
+    value: &'a T,
+    flag: *mut isize,
+}
+
+impl<'a, T> PyRef<'a, T> {
+    /// Counts a shared borrow; `None` while the value is mutably borrowed (or the count is at its limit).
+    ///
+    /// # Safety
+    /// `instance` is a live instance whose payload is a non-null `T`, it stays alive for `'a`, and the GIL is held.
+    pub unsafe fn acquire(instance: *mut PytlInstance) -> Option<PyRef<'a, T>> {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let flag = &raw mut (*instance).borrow;
+            let count = *flag;
+            if count < 0 || count == isize::MAX {
+                return None;
+            }
+            *flag = count + 1;
+            Some(PyRef { value: &*((*instance).payload as *const T), flag })
+        }
+    }
+}
+
+impl<'a, T> Deref for PyRef<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value
+    }
+}
+
+impl<'a, T> Drop for PyRef<'a, T> {
+    fn drop(&mut self) {
+        // SAFETY: the instance outlives the guard (`acquire`'s contract) and the count includes this guard.
+        unsafe {
+            if *self.flag > 0 {
+                *self.flag -= 1;
+            }
+        }
+    }
+}
+
+/// The exclusive borrow of an instance's value; dereferences to `&mut T`.
+pub struct PyRefMut<'a, T> {
+    value: &'a mut T,
+    flag: *mut isize,
+}
+
+impl<'a, T> PyRefMut<'a, T> {
+    /// Takes the exclusive borrow; `None` while any other borrow exists.
+    ///
+    /// # Safety
+    /// As `PyRef::acquire`, and the value is never reached except through these guards (a mutable class).
+    pub unsafe fn acquire(instance: *mut PytlInstance) -> Option<PyRefMut<'a, T>> {
+        // SAFETY: the caller's contract; a flag of 0 means no other reference to the value exists.
+        unsafe {
+            let flag = &raw mut (*instance).borrow;
+            if *flag != 0 {
+                return None;
+            }
+            *flag = -1;
+            Some(PyRefMut { value: &mut *((*instance).payload as *mut T), flag })
+        }
+    }
+}
+
+impl<'a, T> Deref for PyRefMut<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.value
+    }
+}
+
+impl<'a, T> DerefMut for PyRefMut<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value
+    }
+}
+
+impl<'a, T> Drop for PyRefMut<'a, T> {
+    fn drop(&mut self) {
+        // SAFETY: the instance outlives the guard and holds -1 for it.
+        unsafe { *self.flag = 0 }
+    }
+}

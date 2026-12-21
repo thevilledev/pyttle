@@ -1,0 +1,194 @@
+//! `Bag` takes `*args` / `**kwargs` in its constructor and methods,
+//! `Holder` is a subclassable class with an instance dict (a GC type) whose methods return the crate's own
+//! error type, `Seq` answers `seq[i]` and `seq[a:b:c]` through `PySlice` and iterates through `PyIterator`, and
+//! `Bare` is a class without a docstring.
+//! Tests: `tests/py/pydemo/test_extras.py`, `tests/py/pydemo/test_gc.py`.
+
+use crate::extras::{DemoError, parse_positive};
+use pyttle::{
+    CompareOp, Exc, PyErr, PyIterator, PyList, PyModule, PyObject, PyResult, PySlice, Python, VarArgs, VarKwargs, pyclass,
+};
+use std::cell::RefCell;
+
+/// What a `Bag` was made from.
+pub struct Bag {
+    positional: usize,
+    keywords: Vec<String>,
+}
+
+fn keyword_names(kwargs: &VarKwargs) -> PyResult<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    for (key, _) in kwargs.0.items()? {
+        names.push(key.extract::<String>()?);
+    }
+    names.sort();
+    Ok(names)
+}
+
+pyclass! {
+    mod bag_glue;
+    /// Remembers how it was called.
+    class Bag("pydemo.Bag", subclass) {
+        #[new]
+        fn new(args: VarArgs, kwargs: VarKwargs) -> PyResult<Bag> {
+            Ok(Bag { positional: args.0.len(), keywords: keyword_names(&kwargs)? })
+        }
+
+        /// (number of positional arguments, sorted keyword names) given to the constructor.
+        #[getter]
+        fn made_from(&self) -> (usize, Vec<String>) {
+            (self.positional, self.keywords.clone())
+        }
+
+        /// A method with a leading parameter, `*args` and `**kwargs`.
+        fn mix(&self, first: i64, rest: VarArgs, options: VarKwargs) -> PyResult<(i64, usize, Vec<String>)> {
+            Ok((first, rest.0.len(), keyword_names(&options)?))
+        }
+
+        fn __call__(&self, args: VarArgs, kwargs: VarKwargs) -> (usize, usize) {
+            (args.0.len(), kwargs.0.len())
+        }
+
+        #[staticmethod]
+        fn count_all(args: VarArgs) -> usize {
+            args.0.len()
+        }
+
+        #[classmethod]
+        fn keywords_of(cls: &PyObject, kwargs: VarKwargs) -> PyResult<(String, Vec<String>)> {
+            Ok((cls.getattr(c"__name__")?.extract::<String>()?, keyword_names(&kwargs)?))
+        }
+    }
+}
+
+/// A named value with free attributes (`dict`): instances take part in reference cycles that the cyclic GC
+/// collects.
+pub struct Holder {
+    name: RefCell<String>,
+}
+
+pyclass! {
+    mod holder_glue;
+    /// A named holder of attributes.
+    class Holder("pydemo.Holder", dict, weakref, subclass) {
+        /// Refuses a name that is a negative number (the crate's own error type, through `Into<PyErr>`).
+        #[new]
+        fn new(name: &str = "holder") -> Result<Holder, DemoError> {
+            if let Ok(value) = name.trim().parse::<i64>() {
+                if value < 0 {
+                    return Err(DemoError::Negative(value));
+                }
+            }
+            Ok(Holder { name: RefCell::new(String::from(name)) })
+        }
+
+        #[getter]
+        fn name(&self) -> String {
+            self.name.borrow().clone()
+        }
+
+        /// The name; a name that is all digits must be a valid count.
+        #[setter]
+        fn set_name(&self, name: String) -> Result<(), DemoError> {
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+                parse_positive(&name)?;
+            }
+            *self.name.borrow_mut() = name;
+            Ok(())
+        }
+
+        /// The name parsed as a count.
+        fn count(&self) -> Result<i64, DemoError> {
+            parse_positive(&self.name.borrow())
+        }
+
+        fn __hash__(&self) -> Result<isize, DemoError> {
+            Ok(isize::try_from(parse_positive(&self.name.borrow())?).unwrap_or(isize::MAX))
+        }
+    }
+}
+
+/// An immutable sequence of integers.
+pub struct Seq {
+    values: Vec<i64>,
+}
+
+impl Seq {
+    fn item(&self, index: isize) -> PyResult<i64> {
+        let length = isize::try_from(self.values.len()).unwrap_or(isize::MAX);
+        let position = if index < 0 { index.wrapping_add(length) } else { index };
+        usize::try_from(position)
+            .ok()
+            .and_then(|position| self.values.get(position).copied())
+            .ok_or_else(|| PyErr::new(Exc::IndexError, "Seq index out of range"))
+    }
+}
+
+pyclass! {
+    mod seq_glue;
+    /// A sequence of integers that supports slicing.
+    class Seq("pydemo.Seq") {
+        #[new]
+        fn new(values: Vec<i64>) -> PyResult<Seq> {
+            Ok(Seq { values })
+        }
+
+        fn __len__(&self) -> usize {
+            self.values.len()
+        }
+
+        /// Compares the length with an integer; `seq == 10**30` (an operand that does not fit) is
+        /// `NotImplemented`, so Python answers False instead of raising `OverflowError`.
+        fn __richcmp__(&self, other: i64, op: CompareOp) -> bool {
+            op.matches(i64::try_from(self.values.len()).unwrap_or(i64::MAX).cmp(&other))
+        }
+
+        /// `seq[i]` gives an int, `seq[a:b:c]` a list.
+        fn __getitem__(&self, py: Python, key: &PyObject) -> PyResult<PyObject> {
+            if let Ok(slice) = key.extract::<&PySlice>() {
+                let indices = slice.indices(self.values.len())?;
+                let mut picked: Vec<PyObject> = Vec::new();
+                picked.try_reserve_exact(indices.count)?;
+                let mut at = indices.start;
+                for _ in 0..indices.count {
+                    picked.push(pyttle::IntoPyObject::into_pyobject(self.item(at)?, py)?);
+                    at = at.wrapping_add(indices.step);
+                }
+                return Ok(PyList::new(py, picked)?.into_object());
+            }
+            let index = key.extract::<isize>()?;
+            pyttle::IntoPyObject::into_pyobject(self.item(index)?, py)
+        }
+
+        /// An iterator over a list of the values.
+        fn __iter__(&self, py: Python) -> PyResult<PyIterator> {
+            let mut items: Vec<PyObject> = Vec::new();
+            items.try_reserve_exact(self.values.len())?;
+            for value in &self.values {
+                items.push(pyttle::IntoPyObject::into_pyobject(*value, py)?);
+            }
+            PyIterator::from_object(PyList::new(py, items)?.as_object())
+        }
+    }
+}
+
+pub struct Bare;
+
+pyclass! {
+    mod bare_glue;
+    class Bare("pydemo.Bare") {
+        #[new]
+        fn new() -> PyResult<Bare> {
+            Ok(Bare)
+        }
+    }
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    let _ = py;
+    module.add_class::<Bag>()?;
+    module.add_class::<Holder>()?;
+    module.add_class::<Seq>()?;
+    module.add_class::<Bare>()?;
+    Ok(())
+}

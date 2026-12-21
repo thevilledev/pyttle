@@ -1,0 +1,19 @@
+#![dialect(Rust)]
+//! Extension module `fx`: the module object comes from the C shim, the arithmetic from fxlib.
+
+use std::ffi::c_void;
+
+unsafe extern "C" {
+    fn fxshim_create() -> *mut c_void;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn fx_answer(x: i64) -> i64 {
+    fxlib::answer(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyInit_fx() -> *mut c_void {
+    // SAFETY: called by CPython with the GIL held; the shim only creates a module object.
+    unsafe { fxshim_create() }
+}

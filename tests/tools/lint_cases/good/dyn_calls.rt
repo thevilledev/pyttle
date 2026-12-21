@@ -1,0 +1,33 @@
+// lint-case: profile=base
+//! Trait-object calls that are not recursion: another crate trait's objects, std traits, and a type's own
+//! inherent method of the same name.
+
+pub trait Source {
+    fn read(&self) -> u32;
+}
+
+pub trait Sink {
+    fn write(&self, v: u32) -> u32;
+}
+
+pub struct Pipe {
+    from: Box<dyn Source>,
+}
+
+impl Sink for Pipe {
+    fn write(&self, v: u32) -> u32 {
+        v + self.from.read() // Source, not Sink
+    }
+}
+
+pub struct Constant(u32);
+
+impl Source for Constant {
+    fn read(&self) -> u32 {
+        self.0
+    }
+}
+
+pub fn show(v: &dyn std::fmt::Display) -> String {
+    v.to_string()
+}

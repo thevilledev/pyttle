@@ -1,0 +1,142 @@
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+//! polynomial: a class with a constructor, properties, operators, indexing, iteration and calls.
+
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+use pyttle::{
+    CompareOp, Exc, FromPyObject, IntoPyObject, PyErr, PyIterator, PyList, PyModule, PyObject, PyResult, Python, VarArgs,
+    pyclass, pymodule,
+};
+
+/// A polynomial with float coefficients. The Python object owns this value.
+pub struct Poly {
+    /// The constant term first. The last one is not zero, so equal polynomials have equal vectors.
+    coefficients: Vec<f64>,
+}
+
+impl Poly {
+    fn from_coefficients(mut coefficients: Vec<f64>) -> Poly {
+        while coefficients.last() == Some(&0.0) {
+            coefficients.pop();
+        }
+        Poly { coefficients }
+    }
+}
+
+/// The other operand of `+` and `*`: a polynomial or a number. A type of your own can be a parameter once it
+/// implements `FromPyObject`.
+pub struct Operand(Vec<f64>);
+
+impl<'a> FromPyObject<'a> for Operand {
+    fn extract(object: &'a PyObject) -> PyResult<Operand> {
+        if let Ok(poly) = object.extract::<&Poly>() {
+            return Ok(Operand(poly.coefficients.clone()));
+        }
+        Ok(Operand(vec![object.extract::<f64>()?]))
+    }
+}
+
+pyclass! {
+    mod poly_glue;
+    /// A polynomial. Poly(1, 0, 2) is 1 + 2 x**2.
+    class Poly("polynomial.Poly", subclass) {
+        #[new]
+        fn new(coefficients: VarArgs) -> PyResult<Poly> {
+            Ok(Poly::from_coefficients(coefficients.0.as_object().extract::<Vec<f64>>()?))
+        }
+
+        /// The polynomial (x - root) (x - root) ..
+        #[staticmethod]
+        fn from_roots(roots: Vec<f64>) -> Poly {
+            let one = Poly { coefficients: vec![1.0] };
+            roots.iter().fold(one, |product, root| product.__mul__(Operand(vec![-root, 1.0])))
+        }
+
+        /// The highest power of x; None for the zero polynomial.
+        #[getter]
+        fn degree(&self) -> Option<usize> {
+            self.coefficients.len().checked_sub(1)
+        }
+
+        /// The derivative.
+        fn derivative(&self) -> Poly {
+            Poly { coefficients: self.coefficients.iter().enumerate().skip(1).map(|(power, it)| power as f64 * it).collect() }
+        }
+
+        /// The value at `x`.
+        fn __call__(&self, x: f64) -> f64 {
+            self.coefficients.iter().rev().fold(0.0, |value, it| value * x + it)
+        }
+
+        // An operand that is neither a Poly nor a number makes the operator answer NotImplemented, so Python
+        // raises its usual TypeError.
+        fn __add__(&self, other: Operand) -> Poly {
+            let (mut sum, shorter) = if self.coefficients.len() >= other.0.len() {
+                (self.coefficients.clone(), other.0)
+            } else {
+                (other.0, self.coefficients.clone())
+            };
+            for (slot, it) in sum.iter_mut().zip(&shorter) {
+                *slot += it;
+            }
+            Poly::from_coefficients(sum)
+        }
+
+        fn __radd__(&self, other: Operand) -> Poly {
+            self.__add__(other)
+        }
+
+        fn __mul__(&self, other: Operand) -> Poly {
+            let length = (self.coefficients.len() + other.0.len()).saturating_sub(1);
+            let mut product = vec![0.0; length];
+            for (power, left) in self.coefficients.iter().enumerate() {
+                for (slot, right) in product.iter_mut().skip(power).zip(&other.0) {
+                    *slot += left * right;
+                }
+            }
+            Poly::from_coefficients(product)
+        }
+
+        fn __rmul__(&self, other: Operand) -> Poly {
+            self.__mul__(other)
+        }
+
+        /// The number of coefficients.
+        fn __len__(&self) -> usize {
+            self.coefficients.len()
+        }
+
+        /// The coefficient of x**power.
+        fn __getitem__(&self, power: usize) -> PyResult<f64> {
+            self.coefficients.get(power).copied().ok_or_else(|| PyErr::new(Exc::IndexError, "no such power of x"))
+        }
+
+        /// Iterates over the coefficients, the constant term first.
+        fn __iter__(&self, py: Python) -> PyResult<PyIterator> {
+            let items = self.coefficients.iter().map(|it| it.into_pyobject(py)).collect::<PyResult<Vec<PyObject>>>()?;
+            PyIterator::from_object(PyList::new(py, items)?.as_object())
+        }
+
+        fn __repr__(&self) -> String {
+            let coefficients: Vec<String> = self.coefficients.iter().map(|it| format!("{:?}", it)).collect();
+            format!("Poly({})", coefficients.join(", "))
+        }
+
+        fn __richcmp__(&self, other: &Poly, op: CompareOp) -> PyResult<bool> {
+            match op {
+                CompareOp::Eq => Ok(self.coefficients == other.coefficients),
+                CompareOp::Ne => Ok(self.coefficients != other.coefficients),
+                _ => Err(PyErr::new(Exc::TypeError, "polynomials are not ordered")),
+            }
+        }
+    }
+}
+
+fn polynomial_init(_py: Python, module: &PyModule) -> PyResult<()> {
+    module.add_class::<Poly>()
+}
+
+pymodule!(PyInit_polynomial, "polynomial", "A class with operators and iteration.", polynomial_init);

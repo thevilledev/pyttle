@@ -1,0 +1,5 @@
+//! The raw layer: CPython's stable ABI (3.11) as plain `extern "C"` imports, the C shim, the header constants
+//! and the `#[repr(C)]` mirrors of the few structs that cross. All of it lives in crate `pyttle_ffi`;
+//! this module keeps the path `pyttle::ffi` that user crates and the macros name.
+
+pub use pyttle_ffi::*;

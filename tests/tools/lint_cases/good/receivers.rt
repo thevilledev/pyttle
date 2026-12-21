@@ -1,0 +1,70 @@
+// lint-case: profile=base
+//! Method calls whose receiver type is not the caller's own type are not recursion.
+
+pub trait Encode {
+    fn encode(&self) -> usize;
+}
+
+impl Encode for [u8] {
+    fn encode(&self) -> usize {
+        self.len()
+    }
+}
+
+impl Encode for Vec<u8> {
+    fn encode(&self) -> usize {
+        self.as_slice().encode() // the impl for [u8], not this one
+    }
+}
+
+pub struct Bag {
+    parts: Vec<Bag>,
+}
+
+impl Bag {
+    pub fn len(&self) -> usize {
+        self.parts.len() // Vec::len
+    }
+}
+
+pub struct Writer {
+    inner: Option<other::Encoder>,
+}
+
+impl Writer {
+    fn encoder(&mut self) -> Result<&mut other::Encoder, u32> {
+        self.inner.as_mut().ok_or(1)
+    }
+
+    pub fn encode(&mut self, data: &[u8]) -> Result<Vec<u8>, u32> {
+        self.encoder()?.encode(data) // other::Encoder::encode
+    }
+}
+
+pub struct Helper {
+    n: u32,
+}
+
+impl Helper {
+    pub fn new(n: u32) -> Helper {
+        Helper { n }
+    }
+
+    pub fn eval(&self, k: u32) -> u32 {
+        self.n + k
+    }
+}
+
+pub struct Prepared {
+    n: u32,
+}
+
+impl Prepared {
+    pub fn eval(&self, k: u32) -> u32 {
+        Helper::new(self.n).eval(k) // Helper::eval, through a path call's return type
+    }
+
+    pub fn eval_foreign(&self) -> usize {
+        std::string::String::new().len()
+    }
+}

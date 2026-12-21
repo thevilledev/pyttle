@@ -1,0 +1,125 @@
+//! The builtin exception classes that pyttle raises by index (`pytl_exc` of the shim). Plain data over the
+//! raw layer; `pyttle::Exc` re-exports it.
+
+use std::ffi::c_int;
+
+/// Built-in exception classes. `index()` is the argument of the shim's `pytl_exc`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exc {
+    BaseException,
+    Exception,
+    TypeError,
+    ValueError,
+    RuntimeError,
+    IndexError,
+    KeyError,
+    AttributeError,
+    OverflowError,
+    ZeroDivisionError,
+    NotImplementedError,
+    OSError,
+    MemoryError,
+    SystemError,
+    StopIteration,
+    BufferError,
+    ImportError,
+    UnicodeDecodeError,
+    ArithmeticError,
+    LookupError,
+    AssertionError,
+    FileNotFoundError,
+    PermissionError,
+    Warning,
+    UserWarning,
+    DeprecationWarning,
+    RuntimeWarning,
+    FutureWarning,
+    KeyboardInterrupt,
+    RecursionError,
+    FileExistsError,
+    IsADirectoryError,
+    EOFError,
+}
+
+impl Exc {
+    /// Every variant, in index order.
+    pub const ALL: [Exc; 33] = [
+        Exc::BaseException,
+        Exc::Exception,
+        Exc::TypeError,
+        Exc::ValueError,
+        Exc::RuntimeError,
+        Exc::IndexError,
+        Exc::KeyError,
+        Exc::AttributeError,
+        Exc::OverflowError,
+        Exc::ZeroDivisionError,
+        Exc::NotImplementedError,
+        Exc::OSError,
+        Exc::MemoryError,
+        Exc::SystemError,
+        Exc::StopIteration,
+        Exc::BufferError,
+        Exc::ImportError,
+        Exc::UnicodeDecodeError,
+        Exc::ArithmeticError,
+        Exc::LookupError,
+        Exc::AssertionError,
+        Exc::FileNotFoundError,
+        Exc::PermissionError,
+        Exc::Warning,
+        Exc::UserWarning,
+        Exc::DeprecationWarning,
+        Exc::RuntimeWarning,
+        Exc::FutureWarning,
+        Exc::KeyboardInterrupt,
+        Exc::RecursionError,
+        Exc::FileExistsError,
+        Exc::IsADirectoryError,
+        Exc::EOFError,
+    ];
+
+    pub fn index(self) -> c_int {
+        match self {
+            Exc::BaseException => 0,
+            Exc::Exception => 1,
+            Exc::TypeError => 2,
+            Exc::ValueError => 3,
+            Exc::RuntimeError => 4,
+            Exc::IndexError => 5,
+            Exc::KeyError => 6,
+            Exc::AttributeError => 7,
+            Exc::OverflowError => 8,
+            Exc::ZeroDivisionError => 9,
+            Exc::NotImplementedError => 10,
+            Exc::OSError => 11,
+            Exc::MemoryError => 12,
+            Exc::SystemError => 13,
+            Exc::StopIteration => 14,
+            Exc::BufferError => 15,
+            Exc::ImportError => 16,
+            Exc::UnicodeDecodeError => 17,
+            Exc::ArithmeticError => 18,
+            Exc::LookupError => 19,
+            Exc::AssertionError => 20,
+            Exc::FileNotFoundError => 21,
+            Exc::PermissionError => 22,
+            Exc::Warning => 23,
+            Exc::UserWarning => 24,
+            Exc::DeprecationWarning => 25,
+            Exc::RuntimeWarning => 26,
+            Exc::FutureWarning => 27,
+            Exc::KeyboardInterrupt => 28,
+            Exc::RecursionError => 29,
+            Exc::FileExistsError => 30,
+            Exc::IsADirectoryError => 31,
+            Exc::EOFError => 32,
+        }
+    }
+
+    /// The class object, borrowed. It lives as long as the interpreter.
+    pub fn as_ptr(self) -> *mut crate::PyObject {
+        // SAFETY: a plain C function; every index of the enum is in its range.
+        unsafe { crate::pytl_exc(self.index()) }
+    }
+}

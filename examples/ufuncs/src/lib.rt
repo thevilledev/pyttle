@@ -1,0 +1,95 @@
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+//! ufuncs: genuine NumPy ufuncs whose inner loops are native. This one goes below pyttle's macros: it has a C shim
+//! of its own (csrc/npshim.c), `extern "C"` functions and `unsafe` code.
+
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+use pyttle::{PyErr, PyModule, PyObject, PyResult, Python, ffi, pymodule};
+use std::ffi::{CStr, c_char, c_int, c_void};
+
+/// NumPy's type of an inner loop: operand pointers, the number of items, byte steps, and a data word.
+type Loop = extern "C" fn(*mut *mut c_char, *const isize, *const isize, *mut c_void);
+
+unsafe extern "C" {
+    fn pynp_init() -> c_int;
+    fn pynp_ufunc_new(
+        function: Loop,
+        types: *const c_char,
+        nin: c_int,
+        nout: c_int,
+        name: *const c_char,
+        doc: *const c_char,
+    ) -> *mut ffi::PyObject;
+}
+
+const NPY_DOUBLE: u8 = 12;
+
+fn smoothstep(x: f64) -> f64 {
+    let t = x.max(0.0).min(1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+/// Item `i` of operand `k`.
+///
+/// # Safety
+/// `args` and `steps` are the ones NumPy passed to a loop, `k` is below the operand count and `i` below the count.
+unsafe fn item(args: *mut *mut c_char, steps: *const isize, k: usize, i: isize) -> *mut f64 {
+    // SAFETY: the caller's contract: this is the address of an item of the operand.
+    unsafe { (*args.add(k)).offset(i.wrapping_mul(*steps.add(k))) as *mut f64 }
+}
+
+// NumPy runs these loops without the GIL, on several threads at once: they touch nothing but the operands. NumPy may
+// pass unaligned items.
+
+extern "C" fn smoothstep_loop(args: *mut *mut c_char, count: *const isize, steps: *const isize, _data: *mut c_void) {
+    // SAFETY: NumPy's contract for a loop with one float64 input and one float64 output.
+    unsafe {
+        for i in 0..*count {
+            let x = item(args, steps, 0, i).read_unaligned();
+            item(args, steps, 1, i).write_unaligned(smoothstep(x));
+        }
+    }
+}
+
+extern "C" fn lerp_loop(args: *mut *mut c_char, count: *const isize, steps: *const isize, _data: *mut c_void) {
+    // SAFETY: NumPy's contract for a loop with three float64 inputs and one float64 output.
+    unsafe {
+        for i in 0..*count {
+            let a = item(args, steps, 0, i).read_unaligned();
+            let b = item(args, steps, 1, i).read_unaligned();
+            let t = item(args, steps, 2, i).read_unaligned();
+            item(args, steps, 3, i).write_unaligned(lerp(a, b, t));
+        }
+    }
+}
+
+/// A ufunc of `inputs` float64 inputs and one float64 output.
+fn ufunc(py: Python, function: Loop, inputs: c_int, name: &'static CStr, doc: &'static CStr) -> PyResult<PyObject> {
+    let types = [NPY_DOUBLE; 4];
+    if !(0..4).contains(&inputs) {
+        return Err(PyErr::system_error("at most three inputs"));
+    }
+    // SAFETY: inputs + 1 type numbers, which the shim copies; static texts; the result is a new reference or NULL.
+    unsafe {
+        let made = pynp_ufunc_new(function, types.as_ptr() as *const c_char, inputs, 1, name.as_ptr(), doc.as_ptr());
+        PyObject::from_owned_ptr_or_err(py, made)
+    }
+}
+
+fn ufuncs_init(py: Python, module: &PyModule) -> PyResult<()> {
+    // SAFETY: a plain C function, called with the GIL held.
+    if unsafe { pynp_init() } < 0 {
+        return Err(PyErr::fetch(py)); // the ImportError
+    }
+    module.add(c"smoothstep", ufunc(py, smoothstep_loop, 1, c"smoothstep", c"0 below 0, 1 above 1, and 3 x**2 - 2 x**3 between.")?)?;
+    module.add(c"lerp", ufunc(py, lerp_loop, 3, c"lerp", c"a + (b - a) * t")?)
+}
+
+pymodule!(PyInit_ufuncs, "ufuncs", "NumPy ufuncs with native inner loops.", ufuncs_init);

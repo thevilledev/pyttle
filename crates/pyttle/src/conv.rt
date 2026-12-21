@@ -1,0 +1,128 @@
+//! Conversions between Rattle values and Python objects: the three traits, the markers
+//! `ListItem` and `SeqItem`, and the token, objects and `()`. Numbers, text and containers are in `conv/*`.
+//! There are no blanket impls over user types: `pyclass!` writes the impls of each class.
+
+mod containers;
+mod maps;
+mod numbers;
+mod text;
+
+pub use containers::{dict_pairs, pairs_to_dict};
+
+use crate::err::{PyErr, PyResult};
+use crate::object::PyObject;
+use crate::python::Python;
+
+/// A value that becomes a Python object.
+pub trait IntoPyObject {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject>;
+}
+
+/// A value taken from a Python object. `'a` is the lifetime of the borrowed object, so `&'a str` and
+/// `&'a T` (a class payload) can borrow from it.
+pub trait FromPyObject<'a>: Sized {
+    fn extract(object: &'a PyObject) -> PyResult<Self>;
+
+    /// True only for `Python`: such a parameter takes no Python argument.
+    fn is_token() -> bool {
+        false
+    }
+
+    /// What the parameter takes from a call: one argument, or (`VarArgs`, `VarKwargs`) the rest of them.
+    fn arg_kind() -> crate::args::ArgKind {
+        crate::args::ArgKind::Single
+    }
+}
+
+/// What an exported function may return: an `IntoPyObject` value, or a `Result` of one whose error converts
+/// into `PyErr` (`PyResult<T>`, or a binding crate's own error type with `impl From<Fail> for PyErr`).
+pub trait PyReturn {
+    fn into_py_result(self, py: Python) -> PyResult<PyObject>;
+}
+
+impl<T: IntoPyObject, E: Into<PyErr>> PyReturn for Result<T, E> {
+    fn into_py_result(self, py: Python) -> PyResult<PyObject> {
+        match self {
+            Ok(value) => value.into_pyobject(py),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+/// A type whose values may be items of a returned `Vec` (a Python list). Every convertible type is one except
+/// `u8`, because `Vec<u8>` is `bytes`; `pyclass!` adds each class.
+pub trait ListItem: IntoPyObject {}
+
+/// A type that may be taken out of a sequence item. Only types that own their data: an item that
+/// `PySequence_GetItem` returns is released before the vector is complete, so a borrow from it would dangle.
+pub trait SeqItem: for<'b> FromPyObject<'b> {}
+
+/// Gives each listed (infallible) type the plain form of `PyReturn`.
+#[macro_export]
+macro_rules! impl_py_return {
+    ($($ty:ty),* $(,)?) => {$(
+        impl $crate::PyReturn for $ty {
+            fn into_py_result(self, py: $crate::Python) -> $crate::PyResult<$crate::PyObject> {
+                $crate::IntoPyObject::into_pyobject(self, py)
+            }
+        }
+    )*};
+}
+
+/// Marks each listed type as an item of returned lists.
+#[macro_export]
+macro_rules! impl_list_item {
+    ($($ty:ty),* $(,)?) => {$( impl $crate::conv::ListItem for $ty {} )*};
+}
+
+/// Marks each listed type as extractable from sequence items (owned types only).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_seq_item {
+    ($($ty:ty),* $(,)?) => {$( impl $crate::conv::SeqItem for $ty {} )*};
+}
+
+crate::impl_py_return!((), PyObject, &PyObject);
+crate::impl_list_item!((), PyObject, &PyObject);
+crate::__pyt_seq_item!(PyObject);
+
+impl<'a> FromPyObject<'a> for Python {
+    fn extract(_object: &'a PyObject) -> PyResult<Python> {
+        // SAFETY: an argument is being converted, so a trampoline holding the GIL is running.
+        Ok(unsafe { Python::assume_gil_acquired() })
+    }
+
+    fn is_token() -> bool {
+        true
+    }
+}
+
+impl<'a> FromPyObject<'a> for &'a PyObject {
+    fn extract(object: &'a PyObject) -> PyResult<&'a PyObject> {
+        Ok(object)
+    }
+}
+
+impl<'a> FromPyObject<'a> for PyObject {
+    fn extract(object: &'a PyObject) -> PyResult<PyObject> {
+        Ok(object.clone())
+    }
+}
+
+impl IntoPyObject for PyObject {
+    fn into_pyobject(self, _py: Python) -> PyResult<PyObject> {
+        Ok(self)
+    }
+}
+
+impl IntoPyObject for &PyObject {
+    fn into_pyobject(self, _py: Python) -> PyResult<PyObject> {
+        Ok(self.clone())
+    }
+}
+
+impl IntoPyObject for () {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        Ok(py.none())
+    }
+}

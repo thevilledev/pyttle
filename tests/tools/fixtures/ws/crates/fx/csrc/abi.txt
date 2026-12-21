@@ -1,0 +1,4 @@
+# What fxshim.c imports besides the shim allow-list of tools/pyext.py (format of pyttle's api.txt).
+num|long long|PyLong_AsLongLong|PyObject *o|o: *mut PyObject|i64|
+num|PyObject *|PyLong_FromLongLong|long long v|v: i64|*mut PyObject|
+err|PyObject *|PyErr_Occurred|void||*mut PyObject|borrowed

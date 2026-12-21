@@ -1,0 +1,323 @@
+//! Buffer functions: typed views of every `Element`, writable views (numeric, `bool` and
+//! object items), the run-time dtype of `RawBuffer` with contiguous and strided requests, the overlap rule, and
+//! `_selftest_dtype` for the format rules of `Dtype::parse`. `FloatArray` is an exporter
+//! written by hand on `ClassSpec`, which `test_buffer.py` uses.
+
+use crate::basics::DEMO_ERROR;
+use crate::point::Point;
+use pyttle::buffer::{Bool8, Dtype, PyBufferMut, RawBuffer};
+use pyttle::{
+    ClassSpec, Element, Exc, IntoPyObject, ObjectSlot, PyBuffer, PyByteArray, PyClass, PyErr, PyModule, PyObject,
+    PyResult, Python, TypeCell, ffi, pyfunctions,
+};
+use std::cell::Cell;
+use std::ffi::{c_char, c_int, c_void};
+
+pyfunctions! {
+    mod array_fns;
+
+    /// The mean of a float64 buffer. Releases the GIL while it sums.
+    fn mean(py: Python, values: PyBuffer<f64>) -> PyResult<f64> {
+        let data = values.as_slice();
+        if data.is_empty() {
+            return Err(DEMO_ERROR.err("mean of an empty buffer"));
+        }
+        let sum = py.allow_threads(|| data.iter().sum::<f64>());
+        Ok(sum / data.len() as f64)
+    }
+
+    /// The type names of the items of an object array ("NULL" for a null item).
+    fn kinds(items: PyBuffer<ObjectSlot>) -> Vec<String> {
+        items.as_slice().iter().map(|it| it.to_object().map_or(String::from("NULL"), |it| it.type_name())).collect()
+    }
+
+    /// A rows x cols array filled with 0, 1, 2, ..
+    fn ramp(py: Python, rows: i64, cols: i64) -> PyResult<PyObject> {
+        let count = rows.checked_mul(cols).filter(|it| *it >= 0 && rows >= 0).ok_or_else(|| PyErr::value_error("bad shape"))?;
+        let value = FloatArray {
+            data: counted(count)?,
+            shape: [rows as isize, cols as isize],
+            strides: [(cols as isize).saturating_mul(8), 8],
+            exports: Cell::new(0),
+        };
+        value.into_pyobject(py)
+    }
+
+    fn exports(array: &PyObject) -> PyResult<i64> {
+        Ok(pyttle::class::payload::<FloatArray>(array)?.exports.get() as i64)
+    }
+
+    /// Fills a writable float64 buffer with 0.5, 1.5, ..
+    fn fill_halves(out: PyBufferMut<f64>) -> i64 {
+        let mut out = out;
+        let data = out.as_mut_slice();
+        for (index, slot) in data.iter_mut().enumerate() {
+            *slot = index as f64 + 0.5;
+        }
+        data.len() as i64
+    }
+
+    /// Stores Point(i, i) in every slot of a writable object buffer, releasing what the slots held.
+    fn fill_points(py: Python, out: PyBufferMut<ObjectSlot>) -> PyResult<i64> {
+        let mut out = out;
+        let slots = out.as_mut_slice();
+        for (index, slot) in slots.iter_mut().enumerate() {
+            slot.replace((Point { x: index as f64, y: index as f64 }).into_pyobject(py)?);
+        }
+        Ok(slots.len() as i64)
+    }
+
+    /// A bytearray holding `count` float64 values 0, 1, .. .
+    fn ramp_bytes(py: Python, count: i64) -> PyResult<PyByteArray> {
+        if count < 0 {
+            return Err(PyErr::value_error("negative count"));
+        }
+        PyByteArray::from_slice(py, &counted(count)?)
+    }
+
+    /// The numpy name `Dtype::parse` gives a format and an item size ("other" when unsupported).
+    fn _selftest_dtype(format: &str, itemsize: isize) -> &'static str {
+        Dtype::parse(format.as_bytes(), itemsize).numpy_name()
+    }
+
+    /// Takes `values` as a typed view of the dtype named `kind` and returns (len, ndim, shape, readonly).
+    fn accepts(kind: &str, values: &PyObject) -> PyResult<(usize, usize, Vec<isize>, bool)> {
+        match kind {
+            "float64" => described::<f64>(values),
+            "float32" => described::<f32>(values),
+            "int64" => described::<i64>(values),
+            "uint64" => described::<u64>(values),
+            "int32" => described::<i32>(values),
+            "uint32" => described::<u32>(values),
+            "int16" => described::<i16>(values),
+            "uint16" => described::<u16>(values),
+            "int8" => described::<i8>(values),
+            "uint8" => described::<u8>(values),
+            "bool" => described::<Bool8>(values),
+            "object" => described::<ObjectSlot>(values),
+            _ => Err(PyErr::value_error("unknown kind")),
+        }
+    }
+
+    /// The sum of a numeric buffer of any supported dtype, as a float (through `RawBuffer`).
+    fn total(values: &PyObject) -> PyResult<f64> {
+        let raw = RawBuffer::get(values, false)?;
+        let sum = match raw.dtype() {
+            Dtype::F64 => summed::<f64>(&raw, |it| *it),
+            Dtype::F32 => summed::<f32>(&raw, |it| f64::from(*it)),
+            Dtype::I64 => summed::<i64>(&raw, |it| *it as f64),
+            Dtype::U64 => summed::<u64>(&raw, |it| *it as f64),
+            Dtype::I32 => summed::<i32>(&raw, |it| f64::from(*it)),
+            Dtype::U32 => summed::<u32>(&raw, |it| f64::from(*it)),
+            Dtype::I16 => summed::<i16>(&raw, |it| f64::from(*it)),
+            Dtype::U16 => summed::<u16>(&raw, |it| f64::from(*it)),
+            Dtype::I8 => summed::<i8>(&raw, |it| f64::from(*it)),
+            Dtype::U8 => summed::<u8>(&raw, |it| f64::from(*it)),
+            Dtype::Bool => summed::<Bool8>(&raw, |it| if it.get() { 1.0 } else { 0.0 }),
+            Dtype::Object | Dtype::Other => None,
+        };
+        sum.ok_or_else(|| PyErr::new(Exc::TypeError, format!("cannot sum dtype {}", raw.dtype().numpy_name())))
+    }
+
+    /// The number of true items of a numpy bool buffer (any non-zero byte counts as true).
+    fn count_true(values: PyBuffer<Bool8>) -> usize {
+        values.as_slice().iter().filter(|it| it.get()).count()
+    }
+
+    /// Sets the items of a bool buffer to True, False, True, ..
+    fn alternate(out: PyBufferMut<Bool8>) -> usize {
+        let mut out = out;
+        let items = out.as_mut_slice();
+        for (index, item) in items.iter_mut().enumerate() {
+            item.set(index % 2 == 0);
+        }
+        items.len()
+    }
+
+    /// (nulls, Nones) among the items of an object buffer.
+    fn object_counts(items: PyBuffer<ObjectSlot>) -> (usize, usize) {
+        let nulls = items.as_slice().iter().filter(|it| it.is_null()).count();
+        let nones = items.as_slice().iter().filter(|it| it.to_object().is_some_and(|it| it.is_none())).count();
+        (nulls, nones)
+    }
+
+    /// out[i] = a[i] + b[i]; refuses an output that shares memory with an input.
+    fn add_into(a: PyBuffer<f64>, b: PyBuffer<f64>, out: PyBufferMut<f64>) -> PyResult<usize> {
+        let mut out = out;
+        if out.overlaps(&a) || out.overlaps(&b) {
+            return Err(PyErr::value_error("output overlaps an input"));
+        }
+        let (left, right) = (a.as_slice(), b.as_slice());
+        let target = out.as_mut_slice();
+        if left.len() != target.len() || right.len() != target.len() {
+            return Err(PyErr::value_error("lengths differ"));
+        }
+        for (index, slot) in target.iter_mut().enumerate() {
+            *slot = left.get(index).copied().unwrap_or(0.0) + right.get(index).copied().unwrap_or(0.0);
+        }
+        Ok(target.len())
+    }
+
+    /// Doubles every item in place, for float64, int64 and int32 buffers (in-place work through `RawBuffer`).
+    fn double_in_place(values: &PyObject) -> PyResult<usize> {
+        let mut raw = RawBuffer::get(values, true)?;
+        let count = if let Some(items) = raw.slice_mut::<f64>() {
+            items.iter_mut().for_each(|it| *it *= 2.0);
+            items.len()
+        } else if let Some(items) = raw.slice_mut::<i64>() {
+            items.iter_mut().for_each(|it| *it = it.wrapping_mul(2));
+            items.len()
+        } else if let Some(items) = raw.slice_mut::<i32>() {
+            items.iter_mut().for_each(|it| *it = it.wrapping_mul(2));
+            items.len()
+        } else {
+            return Err(PyErr::new(Exc::TypeError, format!("cannot double dtype {}", raw.dtype().numpy_name())));
+        };
+        Ok(count)
+    }
+
+    /// ((format, itemsize, dtype), (shape, readonly), (byte length, contiguous)) of a contiguous request.
+    fn raw_info(values: &PyObject, writable: bool) -> PyResult<Info> {
+        let raw = RawBuffer::get(values, writable)?;
+        Ok(info(&raw))
+    }
+
+    /// The same for a strided request (`PyBUF_STRIDES | PyBUF_FORMAT`), with the strides, and the sum of a 1-d or
+    /// 2-d strided float64 view read through `as_ptr` and the strides.
+    fn raw_strided(values: &PyObject) -> PyResult<(Info, Vec<isize>, Option<f64>)> {
+        let raw = RawBuffer::get_with_flags(values, ffi::PyBUF_STRIDES | ffi::PyBUF_FORMAT)?;
+        let sum = if raw.dtype() == Dtype::F64 { strided_sum(&raw) } else { None };
+        Ok((info(&raw), raw.strides().to_vec(), sum))
+    }
+}
+
+/// What `raw_info` returns (tuples convert up to four items).
+type Info = ((Vec<u8>, usize, &'static str), (Vec<isize>, bool), (usize, bool));
+
+/// 0.0, 1.0, .. (`count` values, `count >= 0`); a size that cannot be allocated is a `MemoryError`.
+fn counted(count: i64) -> PyResult<Vec<f64>> {
+    let size = usize::try_from(count).map_err(|_| PyErr::value_error("negative count"))?;
+    let mut data: Vec<f64> = Vec::new();
+    data.try_reserve_exact(size)?;
+    data.extend((0..count).map(|it| it as f64));
+    Ok(data)
+}
+
+/// (len, ndim, shape, readonly) of `values` taken as a typed view of `T`.
+fn described<T: Element>(values: &PyObject) -> PyResult<(usize, usize, Vec<isize>, bool)> {
+    let view = PyBuffer::<T>::get(values)?;
+    Ok((view.len(), view.ndim(), view.shape().to_vec(), view.is_readonly()))
+}
+
+fn summed<T: Element>(raw: &RawBuffer, value: fn(&T) -> f64) -> Option<f64> {
+    Some(raw.slice::<T>()?.iter().map(value).sum())
+}
+
+fn info(raw: &RawBuffer) -> Info {
+    let shape = raw.shape().to_vec();
+    ((raw.format().to_vec(), raw.itemsize(), raw.dtype().numpy_name()), (shape, raw.is_readonly()), (raw.len(), raw.is_contiguous()))
+}
+
+/// Sums a strided float64 view of one or two dimensions. Every offset is checked against the exporter's
+/// extents before it is read; an unaligned base is read with `read_unaligned`.
+fn strided_sum(raw: &RawBuffer) -> Option<f64> {
+    let (shape, strides) = (raw.shape(), raw.strides());
+    let (rows, cols, row_stride, col_stride) = match (shape, strides) {
+        ([n], [s]) => (1, *n, 0, *s),
+        ([m, n], [r, s]) => (*m, *n, *r, *s),
+        _ => return None,
+    };
+    let mut sum = 0.0;
+    for row in 0..rows {
+        for col in 0..cols {
+            let offset = row.checked_mul(row_stride)?.checked_add(col.checked_mul(col_stride)?)?;
+            // SAFETY: `offset` is row * stride0 + col * stride1 with row and col inside the exporter's shape, which
+            // is the address of an item of the exported memory; the view keeps that memory alive.
+            sum += unsafe { std::ptr::read_unaligned(raw.as_ptr().offset(offset) as *const f64) };
+        }
+    }
+    Some(sum)
+}
+
+/// A buffer-exporting class written by hand on `ClassSpec` (the CPython side of the exporter design).
+pub struct FloatArray {
+    data: Vec<f64>,
+    shape: [isize; 2],
+    strides: [isize; 2],
+    exports: Cell<isize>,
+}
+
+static FLOAT_ARRAY: TypeCell = TypeCell::new();
+
+extern "C" fn float_array_dealloc(object: *mut ffi::PyObject) {
+    // SAFETY: CPython calls tp_dealloc once, for an instance with no reference left.
+    unsafe { pyttle::class::dealloc::<FloatArray>(object) }
+}
+
+extern "C" fn float_array_getbuffer(object: *mut ffi::PyObject, view: *mut ffi::Py_buffer, flags: c_int) -> c_int {
+    // SAFETY: CPython holds the GIL while it asks for a buffer.
+    let py = unsafe { Python::assume_gil_acquired() };
+    // SAFETY: `object` is the live exporter.
+    let this = match pyttle::class::payload::<FloatArray>(unsafe { PyObject::borrowed(&object) }) {
+        Ok(this) => this,
+        Err(error) => {
+            error.restore(py);
+            return -1;
+        }
+    };
+    if view.is_null() {
+        PyErr::new(Exc::BufferError, "no view").restore(py);
+        return -1;
+    }
+    let format: *mut c_char = if flags & ffi::PyBUF_FORMAT != 0 { c"d".as_ptr() as *mut c_char } else { std::ptr::null_mut() };
+    // SAFETY: `view` is the caller's Py_buffer; the data, shape and strides live as long as the exporter,
+    // which the view keeps alive through `obj`.
+    unsafe {
+        (*view).buf = this.data.as_ptr() as *mut c_void;
+        (*view).len = (this.data.len() * 8) as isize;
+        (*view).itemsize = 8;
+        (*view).readonly = 0;
+        (*view).ndim = 2;
+        (*view).format = format;
+        (*view).shape = this.shape.as_ptr() as *mut isize;
+        (*view).strides = this.strides.as_ptr() as *mut isize;
+        (*view).suboffsets = std::ptr::null_mut();
+        (*view).internal = std::ptr::null_mut();
+        ffi::Py_IncRef(object);
+        (*view).obj = object;
+    }
+    this.exports.set(this.exports.get() + 1);
+    0
+}
+
+extern "C" fn float_array_releasebuffer(object: *mut ffi::PyObject, _view: *mut ffi::Py_buffer) {
+    // SAFETY: `object` is the live exporter.
+    if let Ok(this) = pyttle::class::payload::<FloatArray>(unsafe { PyObject::borrowed(&object) }) {
+        this.exports.set(this.exports.get() - 1);
+    }
+}
+
+impl PyClass for FloatArray {
+    fn type_cell() -> &'static TypeCell {
+        &FLOAT_ARRAY
+    }
+
+    fn class_spec() -> ClassSpec {
+        let mut spec = ClassSpec::new("pydemo.FloatArray\0", "\0", float_array_dealloc);
+        spec.set_buffer(float_array_getbuffer, float_array_releasebuffer);
+        spec
+    }
+}
+
+impl IntoPyObject for FloatArray {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        let class = FloatArray::type_object(py)?;
+        // SAFETY: the class's own type object.
+        unsafe { pyttle::class::new_instance::<FloatArray>(py, class, self) }
+    }
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    let _ = py;
+    array_fns::register(module)
+}

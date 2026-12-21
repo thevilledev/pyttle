@@ -1,0 +1,78 @@
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+//! rolling: NumPy arrays in and out through the buffer protocol, without NumPy's C API.
+
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+use pyttle::{
+    Dtype, Exc, NativeArray, PyBuffer, PyBufferMut, PyErr, PyModule, PyObject, PyResult, Python, RawBuffer, pyfunctions,
+    pymodule,
+};
+
+pyfunctions! {
+    mod rolling_fns;
+
+    /// The mean of each run of `window` neighbours of a float64 array, as a new array.
+    fn moving_average(py: Python, values: PyBuffer<f64>, window: usize) -> PyResult<PyObject> {
+        let data = values.as_slice();
+        if window == 0 || window > data.len() {
+            return Err(PyErr::value_error(format!("window must be 1 to {}, got {}", data.len(), window)));
+        }
+        // The slice stays valid without the GIL: `values` holds the export until this function returns.
+        let means = py.allow_threads(|| averages(data, window));
+        let shape = [means.len()];
+        NativeArray::from_vec(py, means, &shape) // hands the vector over; no copy
+    }
+
+    /// Moves and scales a float64 array in place, so that it spans `low` to `high`.
+    fn rescale(values: PyBufferMut<f64>, low: f64 = 0.0, high: f64 = 1.0) {
+        let mut values = values;
+        let data = values.as_mut_slice();
+        let least = data.iter().copied().fold(f64::INFINITY, f64::min);
+        let most = data.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let scale = if most > least { (high - low) / (most - least) } else { 0.0 };
+        for value in data.iter_mut() {
+            *value = low + (*value - least) * scale;
+        }
+    }
+
+    /// The mean of each column of a two-dimensional float64 array.
+    fn column_means(py: Python, table: PyBuffer<f64>) -> PyResult<PyObject> {
+        let &[rows, columns] = table.shape() else {
+            return Err(PyErr::value_error(format!("expected 2 dimensions, got {}", table.ndim())));
+        };
+        let columns = usize::try_from(columns).unwrap_or(0);
+        let mut means = vec![0.0; columns];
+        for row in table.as_slice().chunks_exact(columns.max(1)) {
+            for (mean, value) in means.iter_mut().zip(row) {
+                *mean += value / rows as f64;
+            }
+        }
+        NativeArray::from_vec(py, means, &[columns])
+    }
+
+    /// The largest item of an array of one of several dtypes, chosen at run time.
+    fn largest(values: &PyObject) -> PyResult<f64> {
+        let raw = RawBuffer::get(values, false)?;
+        let found = match raw.dtype() {
+            Dtype::F64 => raw.slice::<f64>().and_then(|data| data.iter().copied().reduce(f64::max)),
+            Dtype::F32 => raw.slice::<f32>().and_then(|data| data.iter().map(|it| f64::from(*it)).reduce(f64::max)),
+            Dtype::I64 => raw.slice::<i64>().and_then(|data| data.iter().max()).map(|it| *it as f64),
+            Dtype::I32 => raw.slice::<i32>().and_then(|data| data.iter().max()).map(|it| f64::from(*it)),
+            other => return Err(PyErr::new(Exc::TypeError, format!("unsupported dtype {}", other.numpy_name()))),
+        };
+        found.ok_or_else(|| PyErr::value_error("an empty array has no largest item"))
+    }
+}
+
+fn averages(data: &[f64], window: usize) -> Vec<f64> {
+    data.windows(window).map(|run| run.iter().sum::<f64>() / window as f64).collect()
+}
+
+fn rolling_init(_py: Python, module: &PyModule) -> PyResult<()> {
+    rolling_fns::register(module)
+}
+
+pymodule!(PyInit_rolling, "rolling", "Arrays through the buffer protocol.", rolling_init);

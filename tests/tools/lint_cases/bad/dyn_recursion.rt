@@ -1,0 +1,87 @@
+// lint-case: profile=base
+//! Recursion through a trait object or `impl Trait` of a crate trait reaches every implementation.
+
+pub trait Walk {
+    fn walk(&self) -> u32;
+    fn total(&self) -> u32 { //~ recursion
+        self.walk()
+    }
+}
+
+pub struct Node {
+    kids: Vec<Box<dyn Walk>>,
+}
+
+impl Walk for Node {
+    fn walk(&self) -> u32 { //~ recursion
+        let mut n = 1;
+        for k in &self.kids {
+            n += k.total();
+        }
+        n
+    }
+}
+
+pub struct Leaf;
+
+impl Walk for Leaf {
+    fn walk(&self) -> u32 {
+        1
+    }
+}
+
+pub trait Shape {
+    fn area(&self) -> u32;
+}
+
+pub struct Group {
+    first: u32,
+}
+
+impl Shape for Group {
+    fn area(&self) -> u32 { //~ recursion
+        visit(self)
+    }
+}
+
+pub fn visit(s: &dyn Shape) -> u32 { //~ recursion
+    s.area()
+}
+
+pub struct Tree {
+    depth: u32,
+}
+
+impl Tree {
+    pub fn build(depth: u32) -> Option<Self> {
+        if depth > 0 { Some(Tree { depth: depth - 1 }) } else { None }
+    }
+
+    pub fn size(&self) -> u32 { //~ recursion
+        match Self::build(self.depth) {
+            Some(_) => Self::build(self.depth).map_or(0, |t| t.depth) + crate_size(self),
+            None => 1,
+        }
+    }
+}
+
+fn crate_size(t: &Tree) -> u32 { //~ recursion
+    Tree::build(t.depth).map_or(1, |_| 1) + inner_size(t)
+}
+
+fn inner_size(t: &Tree) -> u32 { //~ recursion
+    match Tree::build(t.depth) {
+        Some(_) => t.size(),
+        None => 0,
+    }
+}
+
+impl Leaf {
+    pub fn again(&self) -> u32 { //~ recursion
+        Self::make().again()
+    }
+
+    pub fn make() -> Self {
+        Leaf
+    }
+}

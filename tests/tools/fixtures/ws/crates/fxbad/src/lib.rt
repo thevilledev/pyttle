@@ -1,0 +1,13 @@
+#![dialect(Rust)]
+
+use std::ffi::c_void;
+
+unsafe extern "C" {
+    fn fxbad_create() -> *mut c_void;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyInit_fxbad() -> *mut c_void {
+    // SAFETY: called by CPython with the GIL held.
+    unsafe { fxbad_create() }
+}

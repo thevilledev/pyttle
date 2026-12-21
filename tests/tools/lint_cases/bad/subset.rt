@@ -1,0 +1,55 @@
+// lint-case: profile=base
+//! Language-subset rules: these hold in every crate, test code included.
+
+use std::collections::*; //~ std-glob
+use std::fmt::{self, Write};
+use crate::own::*;
+
+static mut COUNTER: u32 = 0; //~ forbidden
+pub(crate) static mut TOTAL: u64 = 0; //~ forbidden
+pub static //~ forbidden
+    mut SPLIT: u8 = 0;
+
+union Bits { //~ forbidden
+    f: f64,
+    u: u64,
+}
+
+extern crate alloc; //~ forbidden unsafe
+
+unsafe extern "C" { //~ unsafe
+    fn printf(format: *const u8, ...) -> i32; //~ forbidden
+    static environ: *const *const u8; //~ forbidden
+}
+
+#[global_allocator] //~ allocator
+static GLOBAL: std::alloc::System = std::alloc::System;
+
+pub fn ghost(requires: u32) -> u32 { //~ reserved-word
+    requires //~ reserved-word
+}
+
+pub fn raw(p: *const u8) -> u8 {
+    unsafe { *p } //~ unsafe
+}
+
+#[cfg(test)]
+mod t {
+    use std::io::*; //~ std-glob
+}
+
+#[repr(C, packed)] //~ forbidden
+pub struct Header {
+    tag: u16,
+}
+
+pub fn open<P: AsRef<std::path::Path>>(p: P) -> usize { //~ forbidden
+    p.as_ref().as_os_str().len()
+}
+
+pub fn label(s: impl AsRef<str>) -> usize { //~ forbidden
+    s.as_ref().len()
+}
+
+#[cfg(feature = "extra")] //~ forbidden
+pub fn extra() {}

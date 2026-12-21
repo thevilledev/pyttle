@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Rattle build of the crates of rattle.toml: per-crate steps, then the link of a program or extension.
+
+    tools/rattle-build hello              interface, bodies and object of hello and every crate below it, then link
+    tools/rattle-build --release hello    interface and bodies, then one -O3 --whole-program object, then link
+    tools/rattle-build --dry-run hello    print the commands as a shell script instead of running them
+    tools/rattle-build --test logic       build the crate `logic` with its #[test] functions and run each of them
+
+The workspace is the nearest rattle.toml at or above the current folder, else this repository's.
+
+No Bazel and no proofs (`rattle ... --unproved`): each crate goes through the compiler's `interface`, `bodies`
+and `object` steps, driven from the manifest, and the root is linked with `link` (with `imports` and a
+`cc -shared` image when it has foreign imports, see tools/pyext.py). A crate's direct dependencies are `core`,
+`std` and its `deps`; its object step reads the exports of every crate below it, standard library included.
+
+The compiler is --rattle, else $RATTLE: upstream's bootstrap leaves it in build/rattle of a Rattle checkout.
+The standard library is taken prebuilt from --std, else $RATTLE_STD: one folder holding NAME.rti .rtc .rtg .rts
+.rtb for each of the seven library crates (core os access heap global alloc std), as `tools/rattle-std.sh
+CHECKOUT OUT` makes it; it is copied into the output folder first. A crate listed in the manifest before its
+directory exists is built as an empty library (an empty `fn main` for a bin), as tools/shadow.py does.
+
+Every command runs under `nice -n 15` unless --no-nice is given.
+A step is skipped when its outputs are newer than its inputs and the compiler; --force runs every step.
+Outputs: build/rattle/NAME.{rti,rtc,rtb,rtg,rts}, programs in build/rattle/bin/NAME, extensions in
+build/py/rattle/MODULE.abi3.so (MODULE = the first entry of `modules`).
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))  # also when loaded by file path (tools/pyext.py)
+from rattle_manifest import ManifestError, c_sources, closure, find_root, load  # noqa: E402
+
+LIBS = ["core", "os", "access", "heap", "global", "alloc", "std"]
+LIB_FILES = ["rti", "rtc", "rtg", "rts", "rtb"]
+# The binding macros of pyttle need more than the default expansion budget; the limits must be the same
+# in every step of one crate, so every crate gets them.
+MACRO_LIMITS = ["--max-macro-depth", "512", "--max-macro-steps", "67108864"]
+NICE = ["nice", "-n", "15"]
+# tools/pyext.py imports this file under this name; running it as a script must not make a second copy.
+sys.modules.setdefault("rattle_build", sys.modules[__name__])
+
+
+class BuildError(ManifestError):
+    pass
+
+
+class Workspace:
+    """The crates of one rattle.toml (tools/rattle_manifest.py)."""
+
+    def __init__(self, root=None):
+        self.root = Path(root) if root else find_root()
+        self.crates = load(self.root)
+
+    def spec(self, name):
+        if name not in self.crates:
+            raise BuildError(f"no crate named `{name}` in {self.root / 'rattle.toml'}")
+        return self.crates[name]
+
+    def kind(self, name):
+        return self.spec(name).get("kind", "lib")
+
+    def deps(self, name):
+        return list(self.spec(name).get("deps", []))
+
+    def folder(self, name):
+        return self.root / self.spec(name)["path"]
+
+    def order(self, name):
+        """`name` and every crate below it, each after its dependencies (depth first, in manifest order)."""
+        self.spec(name)
+        return closure(self.crates, name)
+
+    def below(self, name):
+        """The crates `name` depends on, directly or not, in build order."""
+        return self.order(name)[:-1]
+
+    def root_file(self, name):
+        """The crate's root source file, or None if the crate has no sources yet."""
+        source = self.folder(name) / "src"
+        root = source / ("main.rt" if self.kind(name) == "bin" else "lib.rt")
+        return root if root.is_file() else None
+
+    def sources(self, name):
+        source = self.folder(name) / "src"
+        return sorted(path for path in source.rglob("*") if path.suffix in (".rt", ".rs")) if source.is_dir() else []
+
+    def csrc(self, name):
+        """The C files that an extension links: its own and those of the crates below it."""
+        return c_sources(self.root, self.crates, name)
+
+
+class Runner:
+    """Runs commands, or prints them as a shell script (`dry_run`). Paths are shown relative to the root."""
+
+    def __init__(self, root, dry_run=False, nice=True, verbose=False, out=sys.stdout):
+        self.root, self.dry_run, self.nice, self.verbose, self.out = Path(root), dry_run, nice, verbose, out
+        self.started = False
+
+    def show(self, value):
+        text = str(value)
+        prefix = str(self.root) + os.sep
+        return text[len(prefix):] if text.startswith(prefix) else text
+
+    def emit(self, line):
+        if not self.started and self.dry_run:
+            print(f"cd {shlex.quote(str(self.root))}", file=self.out)
+        self.started = True
+        print(line, file=self.out, flush=True)
+
+    def note(self, text):
+        if self.dry_run or self.verbose:
+            self.emit(f"# {text}")
+
+    def run(self, argv, env=None):
+        argv = [str(arg) for arg in argv]
+        command = (NICE if self.nice else []) + argv
+        if self.dry_run or self.verbose:
+            self.emit(" ".join(shlex.quote(self.show(arg)) for arg in command))
+        if self.dry_run:
+            return 0
+        status = subprocess.call(command, cwd=self.root, env=env)
+        if status != 0:
+            raise BuildError(f"command failed with status {status}: {' '.join(argv)}")
+        return status
+
+    def mkdir(self, folder):
+        if self.dry_run:
+            self.emit(f"mkdir -p {shlex.quote(self.show(folder))}")
+        else:
+            Path(folder).mkdir(parents=True, exist_ok=True)
+
+    def copy(self, source, target):
+        if self.dry_run:
+            self.emit(f"cp -p {shlex.quote(self.show(source))} {shlex.quote(self.show(target))}")
+            return
+        if not Path(source).is_file():
+            raise BuildError(f"missing {source}")
+        if not up_to_date([target], [source]):
+            shutil.copy2(source, target)
+
+    def write(self, path, text):
+        if self.dry_run:
+            lines = " ".join(shlex.quote(line) for line in text.rstrip("\n").split("\n"))
+            self.emit(f"mkdir -p {shlex.quote(self.show(Path(path).parent))} && printf '%s\\n' {lines} > {shlex.quote(self.show(path))}")
+            return
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        if not Path(path).is_file() or Path(path).read_text() != text:
+            Path(path).write_text(text)
+
+
+def up_to_date(outputs, inputs):
+    """Every output exists and is at least as new as every input that exists."""
+    try:
+        oldest = min(Path(output).stat().st_mtime_ns for output in outputs)
+    except (OSError, ValueError):
+        return False
+    newest = max((Path(item).stat().st_mtime_ns for item in inputs if Path(item).exists()), default=0)
+    return oldest >= newest
+
+
+def default_out(root):
+    """Folder of the crate files: $RATTLE_OUT (a private one for parallel builds), else build/rattle."""
+    return Path(os.environ["RATTLE_OUT"]).resolve() if os.environ.get("RATTLE_OUT") else Path(root) / "build" / "rattle"
+
+
+def default_rattle(root):
+    """$RATTLE: best a copy of the compiler, so that a rebuild in the Rattle checkout does not change it mid-build."""
+    return Path(os.environ["RATTLE"]) if os.environ.get("RATTLE") else Path(root) / "build" / "rattle" / "compiler" / "rattle"
+
+
+def default_std(root):
+    return Path(os.environ["RATTLE_STD"]) if os.environ.get("RATTLE_STD") else Path(root) / "build" / "rattle" / "std"
+
+
+class Builder:
+    def __init__(self, workspace, runner, rattle=None, std=None, out=None, release=False, force=False, link_options=None):
+        """`link_options` are passed on to `link_pyext` (`stack`, `foreign_stack` overrides)."""
+        self.ws, self.run, self.release, self.force = workspace, runner, release, force
+        self.link_options = dict(link_options or {})
+        self.rattle = Path(rattle) if rattle else default_rattle(workspace.root)
+        self.std = Path(std) if std else default_std(workspace.root)
+        self.out = Path(out) if out else default_out(workspace.root)
+        self.prepared = False
+        self.compiled = set()
+        self.target = None
+
+    def file(self, crate, extension):
+        return self.out / f"{crate}.{extension}"
+
+    def interfaces(self, crates):
+        flags = []
+        for crate in crates:
+            flags += ["--interface", self.file(crate, "rti"), "--codegen-interface", self.file(crate, "rtc")]
+        return flags
+
+    def step(self, argv, outputs, inputs):
+        if not self.force and not self.run.dry_run and up_to_date(outputs, list(inputs) + [self.rattle]):
+            self.run.note(f"up to date: {', '.join(self.run.show(item) for item in outputs)}")
+            return
+        self.run.run(argv)
+
+    def prepare(self):
+        """Checks the compiler and copies the prebuilt standard library into the output folder."""
+        if self.prepared:
+            return
+        self.prepared = True
+        if not self.run.dry_run and not os.access(self.rattle, os.X_OK):
+            raise BuildError(f"no compiler at {self.rattle}: put a copy there, or pass --rattle PATH or RATTLE=PATH")
+        self.run.note(f"R={self.run.show(self.rattle)}, standard library from {self.run.show(self.std)}")
+        extensions = LIB_FILES if self.release else [e for e in LIB_FILES if e != "rtb"]
+        missing = [f"{crate}.{extension}" for crate in LIBS for extension in extensions if not (self.std / f"{crate}.{extension}").is_file()]
+        if missing and not self.run.dry_run:
+            raise BuildError(f"no standard library at {self.std} ({missing[0]} is missing): make it with "
+                             f"`sh tools/rattle-std.sh RATTLE_CHECKOUT DIR`, then pass --std DIR or RATTLE_STD=DIR")
+        self.run.mkdir(self.out)
+        for crate in LIBS:
+            for extension in extensions:
+                self.run.copy(self.std / f"{crate}.{extension}", self.file(crate, extension))
+
+    def root_of(self, crate):
+        """The crate's root file; a placeholder written under the output folder if it has no sources yet."""
+        root = self.ws.root_file(crate)
+        if root is not None:
+            return root
+        placeholder = self.out / "empty" / crate / ("main.rt" if self.ws.kind(crate) == "bin" else "lib.rt")
+        self.run.note(f"{crate} has no sources yet: built as an empty {'program' if self.ws.kind(crate) == 'bin' else 'library'}")
+        self.run.write(placeholder, "#![dialect(Rust)]\n" + ("fn main() {}\n" if self.ws.kind(crate) == "bin" else ""))
+        return placeholder
+
+    def compile_crate(self, crate):
+        """interface + bodies, and in a dev build the crate's own object."""
+        root = self.root_of(crate)
+        direct = ["core", "std"] + self.ws.deps(crate)
+        inputs = (self.ws.sources(crate) or [root]) + [self.file(d, e) for d in direct for e in ("rti", "rtc")]
+        name = ["--crate-name", crate]
+        self.run.note(f"crate {crate} ({self.ws.kind(crate)}; deps: {' '.join(direct)})")
+        self.step([self.rattle, "interface", *name, "--output", self.file(crate, "rti"), "--codegen-output",
+                   self.file(crate, "rtc"), *self.interfaces(direct), *MACRO_LIMITS, root],
+                  [self.file(crate, "rti"), self.file(crate, "rtc")], inputs)
+        self.step([self.rattle, "bodies", *name, "--output", self.file(crate, "rtb"), "--export-output",
+                   self.file(crate, "rtg"), *self.interfaces(direct), *MACRO_LIMITS, root],
+                  [self.file(crate, "rtb"), self.file(crate, "rtg")], inputs)
+        below = LIBS + self.ws.below(crate)
+        if not self.release:
+            exports = [self.file(d, "rtg") for d in below]
+            self.step([self.rattle, "object", *name, "--output", self.file(crate, "rts"), self.file(crate, "rtb"), *exports],
+                      [self.file(crate, "rts")], [self.file(crate, "rtb"), *exports])
+        elif self.ws.kind(crate) == "lib" and crate == self.target:
+            bodies = [self.file(d, "rtb") for d in below]
+            self.step([self.rattle, "object", *name, "--output", self.file(crate, "o3.rts"), "-O3", self.file(crate, "rtb"), *bodies],
+                      [self.file(crate, "o3.rts")], [self.file(crate, "rtb"), *bodies])
+
+    def objects(self, target):
+        """What the link of `target` reads: every object, dependencies first, or the one whole-program object."""
+        crates = LIBS + self.ws.order(target)
+        if not self.release:
+            return [self.file(crate, "rts") for crate in crates]
+        program = self.file(target, "program.rts")
+        bodies = [self.file(target, "rtb")] + [self.file(crate, "rtb") for crate in crates if crate != target]
+        self.step([self.rattle, "object", "--crate-name", target, "--output", program, "-O3", "--whole-program", *bodies],
+                  [program], bodies)
+        return [program]
+
+    def build(self, target):
+        """Builds `target`; returns the program or extension file, or None for a library."""
+        self.target = target
+        order = self.ws.order(target)
+        self.prepare()
+        for crate in order:
+            if crate not in self.compiled or crate == target:
+                self.compile_crate(crate)
+                self.compiled.add(crate)
+        kind = self.ws.kind(target)
+        if kind == "lib":
+            return None
+        objects = self.objects(target)
+        if kind == "pyext":
+            pyext = sys.modules.get("pyext") or load_tool(TOOLS / "pyext.py", "pyext")
+            return pyext.link_pyext(target, objects, pyext.py_root(self.ws.root) / "rattle", self.release,
+                                    runner=self.run, rattle=self.rattle, work_dir=self.out, workspace=self.ws,
+                                    **self.link_options)
+        program = self.out / "bin" / target
+        self.run.mkdir(program.parent)
+        self.step([self.rattle, "link", "--unproved", "--crate-name", target, "--output", program, *objects], [program], objects)
+        return program
+
+
+# ---- tests: `#[test]` functions on the Rattle build, without Bazel --------------------------------
+
+# The harness program: it depends on the crate built with `--tests`, and the compiler's `builtin # with_tests`
+# writes one match arm per test of the interfaces below it. Exit status as bazel/run_tests.sh expects it.
+HARNESS = r"""#![dialect(Rust)]
+//! Runs one `#[test]` of the crate below, chosen by its id (hexadecimal, as `rattle test-list` writes it).
+//! Exit status: 50 the test returned, 51 it returned an error, 52 no such test; a panic is SIGILL (132).
+
+const PASSED: u8 = 50;
+const RETURNED_AN_ERROR: u8 = 51;
+const NO_SUCH_TEST: u8 = 52;
+
+trait Outcome {
+    fn status(self) -> u8;
+}
+
+impl Outcome for () {
+    fn status(self) -> u8 {
+        PASSED
+    }
+}
+
+impl Outcome for u8 {
+    fn status(self) -> u8 {
+        if self == 0 { PASSED } else { RETURNED_AN_ERROR }
+    }
+}
+
+impl<E: std::fmt::Debug> Outcome for Result<(), E> {
+    fn status(self) -> u8 {
+        match self {
+            Ok(()) => PASSED,
+            Err(error) => {
+                eprintln!("Error: {:?}", error);
+                RETURNED_AN_ERROR
+            }
+        }
+    }
+}
+
+fn requested() -> Option<u64> {
+    let argument = std::env::args().nth(1)?;
+    u64::from_str_radix(&argument, 16).ok()
+}
+
+macro_rules! run_requested {
+    ($($id:literal => $test:path,)*) => {
+        match requested() {
+            $(Some($id) => Outcome::status($test()),)*
+            _ => NO_SUCH_TEST,
+        }
+    };
+}
+
+macro_rules! with_tests {
+    ($callback:ident) => { builtin # with_tests };
+}
+
+fn main() -> u8 {
+    with_tests!(run_requested)
+}
+"""
+HARNESS_CRATE = "rattle_test_harness"
+TEST_TIMEOUT = 300
+
+
+class Tester:
+    """`rattle-build --test CRATE`: the crate's `#[test]` functions, each in a process of its own.
+
+    Below CRATE everything is built as usual (dev objects in the output folder). CRATE itself is built a second
+    time with `--tests` into OUT/tests/ (same crate name, so `crate::` paths hold), `rattle test-list` names its
+    tests, a small harness program is linked against it, and every test runs as `harness <id>`."""
+
+    def __init__(self, builder, timeout=TEST_TIMEOUT, filters=()):
+        self.b, self.timeout, self.filters = builder, timeout, list(filters)
+        self.dir = builder.out / "tests"
+
+    def file(self, crate, extension):
+        return self.dir / f"{crate}.{extension}"
+
+    def check(self, crate):
+        ws = self.b.ws
+        if ws.kind(crate) == "pyext" or "pyttle_ffi" in ws.order(crate):
+            raise BuildError(f"`{crate}` has foreign imports: its link needs an image, so it is tested from Python")
+        if ws.root_file(crate) is None:
+            raise BuildError(f"`{crate}` has no sources")
+
+    def build(self, crate):
+        """Builds the test copy of `crate` and its harness; returns (harness program, test list)."""
+        self.check(crate)
+        b, run = self.b, self.b.run
+        for dep in b.ws.below(crate):
+            b.build(dep)
+        b.prepare()
+        run.mkdir(self.dir)
+        root, direct, below = b.ws.root_file(crate), ["core", "std"] + b.ws.deps(crate), LIBS + b.ws.below(crate)
+        inputs = b.ws.sources(crate) + [b.file(d, e) for d in direct for e in ("rti", "rtc")]
+        name = ["--crate-name", crate, "--tests"]
+        run.note(f"crate {crate} with its tests")
+        b.step([b.rattle, "interface", *name, "--output", self.file(crate, "rti"), "--codegen-output",
+                self.file(crate, "rtc"), *b.interfaces(direct), *MACRO_LIMITS, root],
+               [self.file(crate, "rti"), self.file(crate, "rtc")], inputs)
+        b.step([b.rattle, "bodies", *name, "--output", self.file(crate, "rtb"), "--export-output",
+                self.file(crate, "rtg"), *b.interfaces(direct), *MACRO_LIMITS, root],
+               [self.file(crate, "rtb"), self.file(crate, "rtg")], inputs)
+        exports = [b.file(d, "rtg") for d in below]
+        b.step([b.rattle, "object", "--crate-name", crate, "--output", self.file(crate, "rts"), self.file(crate, "rtb"),
+                *exports], [self.file(crate, "rts")], [self.file(crate, "rtb"), *exports])
+        listing = self.file(crate, "test-list")
+        b.step([b.rattle, "test-list", *name, "--output", listing, *b.interfaces(direct), *MACRO_LIMITS, root],
+               [listing], inputs)
+        return self.harness(crate, below, exports), listing
+
+    def harness(self, crate, below, exports):
+        b = self.b
+        source = self.dir / "harness" / "main.rt"
+        b.run.write(source, HARNESS)
+        h = HARNESS_CRATE
+        mine = lambda extension: self.dir / f"{crate}.{h}.{extension}"
+        interfaces = b.interfaces(["core", "std"]) + ["--interface", self.file(crate, "rti"), "--codegen-interface",
+                                                      self.file(crate, "rtc")]
+        inputs = [source, self.file(crate, "rti"), self.file(crate, "rtc")]
+        b.step([b.rattle, "interface", "--crate-name", h, "--output", mine("rti"), "--codegen-output", mine("rtc"),
+                *interfaces, source], [mine("rti"), mine("rtc")], inputs)
+        b.step([b.rattle, "bodies", "--crate-name", h, "--output", mine("rtb"), "--export-output", mine("rtg"),
+                *interfaces, source], [mine("rtb"), mine("rtg")], inputs)
+        exports = exports + [self.file(crate, "rtg")]
+        b.step([b.rattle, "object", "--crate-name", h, "--output", mine("rts"), mine("rtb"), *exports],
+               [mine("rts")], [mine("rtb"), *exports])
+        objects = [b.file(c, "rts") for c in below] + [self.file(crate, "rts"), mine("rts")]
+        program = self.dir / f"{crate}.harness"
+        b.step([b.rattle, "link", "--unproved", "--crate-name", h, "--output", program, *objects], [program], objects)
+        return program
+
+    def run_all(self, crate):
+        """Builds and runs the tests of `crate`; returns the number of failures."""
+        program, listing = self.build(crate)
+        if self.b.run.dry_run:
+            self.b.run.emit(f"# then: {self.b.run.show(program)} ID for each line `ID NAME [panics TEXT|ignored]` of "
+                            f"{self.b.run.show(listing)}; 50 = passed")
+            return 0
+        tests = [line.split(" ", 3) for line in listing.read_text().splitlines() if line.strip()]
+        passed = failed = ignored = 0
+        for fields in tests:
+            test_id, test_name = fields[0], fields[1]
+            expected, text = (fields[2] if len(fields) > 2 else ""), (fields[3] if len(fields) > 3 else "")
+            if self.filters and not any(f in test_name for f in self.filters):
+                continue
+            if expected == "ignored":
+                print(f"ignored {test_name}")
+                ignored += 1
+                continue
+            reason = self.run_one(program, test_id, expected, text)
+            if reason is None:
+                print(f"ok      {test_name}", flush=True)
+                passed += 1
+            else:
+                print(f"FAILED  {test_name}: {reason}", flush=True)
+                failed += 1
+        print(f"{crate}: {passed} passed, {failed} failed, {ignored} ignored (rattle)")
+        return failed
+
+    def run_one(self, program, test_id, expected, text):
+        command = (NICE if self.b.run.nice else []) + [str(program), test_id]
+        try:
+            result = subprocess.run(command, cwd=self.b.ws.root, stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            return "timed out"
+        status = result.returncode if result.returncode >= 0 else 128 - result.returncode
+        errors = result.stderr.decode(errors="replace")
+        if status == 50 and expected != "panics":
+            return None
+        if status == 132 and expected == "panics":
+            # test-list writes the expected message in hexadecimal (a message may hold any byte)
+            try:
+                wanted = bytes.fromhex(text)
+            except ValueError:
+                wanted = text.encode()
+            return None if wanted in result.stderr else f"panicked without the expected message {wanted!r}"
+        sys.stderr.write(errors)
+        return {50: "didn't panic", 51: "returned an error", 52: "the harness lacks it", 132: "panicked",
+                133: "ran out of room (stack or memory)"}.get(status, f"status {status}")
+
+
+def load_tool(path, name):
+    """Imports a tool of tools/ by path (rattle-build has no .py suffix, so it is not importable by name)."""
+    if name in sys.modules:
+        return sys.modules[name]
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Rattle build of the crates of rattle.toml (unproved, step by step)")
+    parser.add_argument("crates", nargs="+", help="crates to build (each with everything below it)")
+    parser.add_argument("--release", action="store_true", help="-O3: one whole-program object for programs and extensions")
+    parser.add_argument("--dry-run", action="store_true", help="print the commands as a shell script, run nothing")
+    parser.add_argument("--rattle", help="the compiler (default: $RATTLE, else build/rattle/compiler/rattle)")
+    parser.add_argument("--std", help="the prebuilt standard library (default: $RATTLE_STD, else build/rattle/std)")
+    parser.add_argument("--out", help="folder of the crate files (default: $RATTLE_OUT, else build/rattle)")
+    parser.add_argument("--force", action="store_true", help="run every step, even when its outputs are up to date")
+    parser.add_argument("--no-nice", action="store_true", help="do not run the commands under nice -n 15")
+    parser.add_argument("--verbose", "-v", action="store_true", help="print each command before running it")
+    parser.add_argument("--test", action="store_true", help="build each crate with its #[test] functions and run them")
+    parser.add_argument("--filter", action="append", default=[], help="--test: only tests whose name contains this")
+    parser.add_argument("--timeout", type=int, default=TEST_TIMEOUT, help="--test: seconds per test")
+    args = parser.parse_args(argv)
+    if args.test and args.release:
+        parser.error("--test builds dev objects; it does not take --release")
+    try:
+        workspace = Workspace()
+        runner = Runner(workspace.root, dry_run=args.dry_run, nice=not args.no_nice, verbose=args.verbose)
+        builder = Builder(workspace, runner, args.rattle, args.std, args.out, args.release, args.force)
+        if args.test:
+            tester = Tester(builder, args.timeout, args.filter)
+            return 1 if sum(tester.run_all(crate) for crate in args.crates) else 0
+        for crate in args.crates:
+            result = builder.build(crate)
+            if result is not None and not args.dry_run:
+                print(f"rattle-build: {runner.show(result)}", file=sys.stderr)
+    except ManifestError as error:
+        print(f"rattle-build: error: {error}", file=sys.stderr)
+        return 1
+    except BrokenPipeError:  # output piped into `head`
+        sys.stderr.close()
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

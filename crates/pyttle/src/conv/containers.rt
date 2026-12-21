@@ -1,0 +1,162 @@
+//! `Option`, `Vec` (a list out; any sequence but `str` in), tuples of 2 to 4, and dicts as `(key, value)`
+//! pairs. Sequences are read with a length snapshot, a fallible reservation (a hostile `__len__` gives
+//! `MemoryError`, not an abort) and one `PySequence_GetItem` per index, so a sequence that shrinks meanwhile
+//! raises its own `IndexError`.
+
+use crate::conv::{FromPyObject, IntoPyObject, ListItem, PyReturn, SeqItem};
+use crate::err::{Exc, PyErr, PyResult};
+use crate::ffi;
+use crate::object::PyObject;
+use crate::python::Python;
+use crate::types::{PyByteArray, PyBytes, PyDict, PyList, PyModule, PyTuple, PyType};
+
+crate::impl_list_item!(PyTuple, PyList, PyDict, PyBytes, PyByteArray, PyType, PyModule);
+crate::__pyt_seq_item!(PyTuple, PyList, PyDict, PyBytes, PyByteArray, PyType, PyModule);
+
+impl<'a, T: FromPyObject<'a>> FromPyObject<'a> for Option<T> {
+    // lint: bounded-recursion(calls the conversion of the element type, a different impl)
+    fn extract(object: &'a PyObject) -> PyResult<Option<T>> {
+        if object.is_none() { Ok(None) } else { Ok(Some(T::extract(object)?)) }
+    }
+}
+
+impl<T: IntoPyObject> IntoPyObject for Option<T> {
+    // lint: bounded-recursion(calls the conversion of the element type, a different impl)
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        match self {
+            Some(value) => value.into_pyobject(py),
+            None => Ok(py.none()),
+        }
+    }
+}
+
+impl<T: IntoPyObject> PyReturn for Option<T> {
+    fn into_py_result(self, py: Python) -> PyResult<PyObject> {
+        self.into_pyobject(py)
+    }
+}
+
+impl<T: ListItem> ListItem for Option<T> {}
+impl<T: SeqItem> SeqItem for Option<T> {}
+
+impl<T: ListItem> IntoPyObject for Vec<T> {
+    // lint: bounded-recursion(calls the conversion of the element type, a different impl)
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        let mut items: Vec<PyObject> = Vec::new();
+        items.try_reserve_exact(self.len())?;
+        for item in self {
+            items.push(item.into_pyobject(py)?);
+        }
+        Ok(PyList::new(py, items)?.into_object())
+    }
+}
+
+impl<T: ListItem> PyReturn for Vec<T> {
+    fn into_py_result(self, py: Python) -> PyResult<PyObject> {
+        self.into_pyobject(py)
+    }
+}
+
+impl<T: ListItem> ListItem for Vec<T> {}
+impl<T: SeqItem> SeqItem for Vec<T> {}
+
+/// The length of a sequence that is not a `str`; an object without a length is the `TypeError` CPython raises.
+fn sequence_length(object: &PyObject) -> PyResult<usize> {
+    if object.has_type_flag(ffi::Py_TPFLAGS_UNICODE_SUBCLASS) {
+        return Err(PyErr::new(Exc::TypeError, "expected a sequence, got str"));
+    }
+    // Sets and dicts have a length but no items by index: refused even when empty. SAFETY: a live object.
+    if unsafe { ffi::PySequence_Check(object.as_ptr()) } == 0 {
+        return Err(object.wrong_type("a sequence"));
+    }
+    // SAFETY: a live object.
+    let size = unsafe { ffi::PySequence_Size(object.as_ptr()) };
+    usize::try_from(size).map_err(|_| PyErr::fetch(object.py()))
+}
+
+/// Item `index` of a sequence converted to `T`; a `TypeError` of the conversion names the index.
+fn sequence_item<T: SeqItem>(object: &PyObject, index: usize) -> PyResult<T> {
+    let py = object.py();
+    let position = isize::try_from(index).map_err(|_| PyErr::overflow_error("index does not fit in Py_ssize_t"))?;
+    // SAFETY: a live object; the result is a new reference or null with an error set.
+    let item = unsafe { PyObject::from_owned_ptr_or_err(py, ffi::PySequence_GetItem(object.as_ptr(), position))? };
+    match T::extract(&item) {
+        Ok(value) => Ok(value),
+        Err(error) if error.is_instance_of(py, Exc::TypeError) => {
+            Err(PyErr::new(Exc::TypeError, format!("item {}: {}", index, error.message(py))))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+impl<'a, T: SeqItem> FromPyObject<'a> for Vec<T> {
+    fn extract(object: &'a PyObject) -> PyResult<Vec<T>> {
+        let length = sequence_length(object)?;
+        let mut items: Vec<T> = Vec::new();
+        items.try_reserve_exact(length)?;
+        for index in 0..length {
+            items.push(sequence_item(object, index)?);
+        }
+        Ok(items)
+    }
+}
+
+/// Tuples: out as a `tuple`, in from any sequence of that exact length (not a `str`).
+macro_rules! tuple_impls {
+    ($count:literal; $($T:ident $value:ident $index:tt),+) => {
+        impl<$($T: IntoPyObject),+> IntoPyObject for ($($T,)+) {
+            fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+                let mut items: Vec<PyObject> = Vec::new();
+                items.try_reserve_exact($count)?;
+                $(items.push(self.$index.into_pyobject(py)?);)+
+                Ok(PyTuple::new(py, items)?.into_object())
+            }
+        }
+
+        impl<$($T: IntoPyObject),+> PyReturn for ($($T,)+) {
+            fn into_py_result(self, py: Python) -> PyResult<PyObject> {
+                self.into_pyobject(py)
+            }
+        }
+
+        impl<$($T: ListItem),+> ListItem for ($($T,)+) {}
+        impl<$($T: SeqItem),+> SeqItem for ($($T,)+) {}
+
+        impl<'a, $($T: SeqItem),+> FromPyObject<'a> for ($($T,)+) {
+            fn extract(object: &'a PyObject) -> PyResult<($($T,)+)> {
+                let length = sequence_length(object)?;
+                if length != $count {
+                    let message = format!("expected a sequence of length {}, got length {}", $count, length);
+                    return Err(PyErr::new(Exc::TypeError, message));
+                }
+                $(let $value: $T = sequence_item(object, $index)?;)+
+                Ok(($($value,)+))
+            }
+        }
+    };
+}
+
+tuple_impls!(2; A a 0, B b 1);
+tuple_impls!(3; A a 0, B b 1, C c 2);
+tuple_impls!(4; A a 0, B b 1, C c 2, D d 3);
+
+/// The pairs of a dict, converted. The dict is copied first (`PyDict::items`), so no Python code runs while
+/// it is walked; keys and values must be owned types for the same reason as sequence items.
+pub fn dict_pairs<K: SeqItem, V: SeqItem>(dict: &PyDict) -> PyResult<Vec<(K, V)>> {
+    let snapshot = dict.items()?;
+    let mut pairs: Vec<(K, V)> = Vec::new();
+    pairs.try_reserve_exact(snapshot.len())?;
+    for (key, value) in &snapshot {
+        pairs.push((K::extract(key)?, V::extract(value)?));
+    }
+    Ok(pairs)
+}
+
+/// A dict of the pairs; a later duplicate key wins, as in `dict(pairs)`.
+pub fn pairs_to_dict<K: IntoPyObject, V: IntoPyObject>(py: Python, pairs: Vec<(K, V)>) -> PyResult<PyDict> {
+    let dict = PyDict::new(py)?;
+    for (key, value) in pairs {
+        dict.set(key, value)?;
+    }
+    Ok(dict)
+}

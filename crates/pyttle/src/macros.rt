@@ -1,0 +1,321 @@
+//! The macros: `pymodule!`, `pyfunctions!`, `pyclass!`. Each writes only module-level
+//! items: the caller's own functions or methods as they are, and a glue module (`mod NAME { use super::*; .. }`)
+//! with one `extern "C" fn` per exported function, named like it (`super::f` is the function, `self::f` its
+//! trampoline). Macro-local names start with `__pyt_`; paths go through `$crate::` only; function pointers
+//! reach `ClassSpec` through typed setters.
+//!
+//! Limits of one invocation (checked by `tools/pyext.py check-macros`): at most 40 functions or
+//! methods and 32 KiB of source, because each muncher step re-emits everything gathered so far. Crate roots
+//! that call the macros carry `#![recursion_limit = "512"]`.
+
+mod class;
+
+/// `pymodule!(PyInit_name, "name", "doc", init_function);`
+#[macro_export]
+macro_rules! pymodule {
+    ($init:ident, $name:literal, $doc:literal, $fill:path) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $init() -> *mut $crate::ffi::PyObject {
+            $crate::module::init(concat!($name, "\0"), concat!($doc, "\0"), $fill)
+        }
+    };
+}
+
+/// Arguments from the slots, then the call. Its value is a `PyResult` of what the callee returns.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_call {
+    ([$slots:ident $specs:ident] [$($receiver:expr),*] ($($a:ident : $t:ty $(= $d:expr)?),*) $($callee:tt)+) => {
+        '__pyt_call: {
+            let mut __pyt_at = 0usize;
+            $(
+                __pyt_at += 1;
+                let $a: $t = match $crate::args::get::<$t>(&$slots, &$specs, __pyt_at) {
+                    Ok(Some(__pyt_value)) => __pyt_value,
+                    Ok(None) => $crate::__pyt_default!([$specs __pyt_at] '__pyt_call $($d)?),
+                    Err(__pyt_error) => break '__pyt_call Err(__pyt_error),
+                };
+            )*
+            let _ = __pyt_at;
+            Ok($($callee)+($($receiver,)* $($a),*))
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_default {
+    ([$specs:ident $at:ident] $label:lifetime) => { break $label Err($crate::args::missing(&$specs, $at)) };
+    ([$specs:ident $at:ident] $label:lifetime $default:expr) => { $default };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_required {
+    () => { true };
+    ($default:expr) => { false };
+}
+
+/// The spec array of a function; entry 0 stands for the function itself. Names are Python names (a raw
+/// identifier `r#type` is `type`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_specs {
+    ($name:expr; $($a:ident : $t:ty $(= $d:expr)?),*) => {
+        [
+            $crate::args::ArgSpec { name: $crate::names::python_name($name), token: false, required: false, kind: $crate::args::ArgKind::Single },
+            $($crate::args::ArgSpec {
+                name: $crate::names::python_name(stringify!($a)),
+                token: <$t as $crate::FromPyObject>::is_token(),
+                required: $crate::__pyt_required!($($d)?),
+                kind: <$t as $crate::FromPyObject>::arg_kind(),
+            },)*
+        ]
+    };
+}
+
+/// The text of a default for `__text_signature__`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_default_text {
+    () => { None };
+    ($default:expr) => { Some(stringify!($default)) };
+}
+
+/// The docstring of a function or method with its signature in front (`args::signed_doc`); `$receiver` is
+/// `"$self"`, `"$type"` or `""`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_signed {
+    ($name:expr, $receiver:expr, [$($doc:literal)*] ($($a:ident : $t:ty $(= $d:expr)?),*)) => {
+        $crate::args::signed_doc(
+            $name,
+            $receiver,
+            &$crate::__pyt_specs!($name; $($a: $t $(= $d)?),*),
+            &[None $(, $crate::__pyt_default_text!($($d)?))*],
+            concat!($($doc, "\n",)* "\0"),
+        )
+    };
+}
+
+/// The first lines of every trampoline: the GIL token and its place in the re-entrancy depth count
+/// (`RecursionError` past the limit, returned through `$fail`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_enter {
+    ($py:ident $entry:ident $fail:expr) => {
+        // SAFETY: CPython holds the GIL while it calls a builtin function, method or slot.
+        let $py = unsafe { $crate::Python::assume_gil_acquired() };
+        let $entry = match $crate::callback::enter() {
+            Ok(__pyt_entry) => __pyt_entry,
+            Err(__pyt_error) => return $fail($py, __pyt_error),
+        };
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_null {
+    ($a:ident) => { $crate::args::EMPTY };
+}
+
+/// A fastcall trampoline: bind, convert, call, hand back the result. `static` calls `$callee` with the arguments
+/// only (functions, static methods). The receiver modes call `$T::$name` with a first argument made from `self`:
+/// `borrow` (`&self`, a shared borrow of the value), `borrow_mut` (`&mut self`, the exclusive borrow of a mutable
+/// class) and `class` (a classmethod's class object, `&PyObject`). Their errors go through `fail_method`
+/// (binary special methods answer `NotImplemented` to a wrong operand).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_fastcall_fn {
+    ($name:ident static ($($a:ident : $t:ty $(= $d:expr)?),*) $callee:path) => {
+        $crate::__pyt_fastcall_fn!(@ $name [] ($($a: $t $(= $d)?),*) $callee, fail []);
+    };
+    ($name:ident $mode:ident $T:ident ($($a:ident : $t:ty $(= $d:expr)?),*)) => {
+        $crate::__pyt_fastcall_fn!(@ $name [$mode $T] ($($a: $t $(= $d)?),*) $T::$name, fail_method [, stringify!($name)]);
+    };
+    (@ $name:ident [$($mode:ident $T:ident)?] ($($a:ident : $t:ty $(= $d:expr)?),*) $callee:path, $fail:ident [$($extra:tt)*]) => {
+        pub extern "C" fn $name(
+            __pyt_slf: *mut $crate::ffi::PyObject,
+            __pyt_args: *const *mut $crate::ffi::PyObject,
+            __pyt_nargs: isize,
+            __pyt_kwnames: *mut $crate::ffi::PyObject,
+        ) -> *mut $crate::ffi::PyObject {
+            $crate::__pyt_enter!(__pyt_py __pyt_entry $crate::callback::fail);
+            $(
+                let mut __pyt_this = match $crate::__pyt_this!($mode $T __pyt_slf) {
+                    Ok(__pyt_this) => __pyt_this,
+                    Err(__pyt_error) => return $crate::callback::fail(__pyt_py, __pyt_error),
+                };
+            )?
+            let __pyt_specs = $crate::__pyt_specs!(stringify!($name); $($a: $t $(= $d)?),*);
+            let mut __pyt_rest = $crate::args::Rest::new();
+            let mut __pyt_slots = [$crate::args::EMPTY $(, $crate::__pyt_null!($a))*];
+            // SAFETY: the arguments are the ones CPython passed to this METH_FASTCALL | METH_KEYWORDS function;
+            // `__pyt_rest` lives as long as the slots.
+            let __pyt_result = match unsafe { $crate::args::bind_fastcall_rest(&__pyt_specs, __pyt_args, __pyt_nargs, __pyt_kwnames, &mut __pyt_slots, &mut __pyt_rest) } {
+                Err(__pyt_error) => Err(__pyt_error),
+                Ok(()) => $crate::__pyt_call!([__pyt_slots __pyt_specs] [$($crate::__pyt_recv!($mode __pyt_this))?] ($($a: $t $(= $d)?),*) $callee),
+            };
+            match __pyt_result {
+                Ok(__pyt_value) => $crate::callback::ret(__pyt_py, __pyt_value),
+                Err(__pyt_error) => $crate::callback::$fail(__pyt_py, __pyt_error $($extra)*),
+            }
+        }
+    };
+}
+
+/// The receiver of a method trampoline as a `PyResult`: a guard over the value of the instance at `$slf`
+/// (`borrow`, `borrow_mut`), or the class object of a classmethod (`class`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_this {
+    (borrow $T:ident $slf:ident) => {
+        // SAFETY: `$slf` is the live object the method was called on.
+        $crate::class::borrow::<$T>(unsafe { $crate::PyObject::borrowed(&$slf) })
+    };
+    (borrow_mut $T:ident $slf:ident) => {
+        // SAFETY: as above.
+        $crate::class::borrow_mut::<$T>(unsafe { $crate::PyObject::borrowed(&$slf) })
+    };
+    (class $T:ident $slf:ident) => {
+        // SAFETY: a METH_CLASS method receives the live class it was called through.
+        $crate::class::class_receiver(unsafe { $crate::PyObject::borrowed(&$slf) })
+    };
+}
+
+/// What the callee receives for the receiver bound by `__pyt_this!`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_recv {
+    (borrow $this:ident) => { &*$this };
+    (borrow_mut $this:ident) => { &mut *$this };
+    (class $this:ident) => { $this };
+}
+
+#[macro_export]
+macro_rules! pyfunctions {
+    (mod $glue:ident; $($rest:tt)*) => {
+        $crate::__pyt_functions! { [$glue __pyt_module] [] [] $($rest)* }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_functions {
+    // Every function is read: write them, the glue module and its `register`.
+    ([$glue:ident $module:ident] [$($item:tt)*] [$({ $name:ident [$($doc:literal)*] ($($a:ident : $t:ty $(= $d:expr)?),*) })*]) => {
+        $($item)*
+
+        #[allow(non_snake_case, unused_mut, unused_variables, clippy::all)]
+        mod $glue {
+            use super::*;
+
+            $( $crate::__pyt_fastcall_fn!($name static ($($a: $t $(= $d)?),*) super::$name); )*
+
+            /// Adds this group's functions to a module.
+            pub fn register($module: &$crate::PyModule) -> $crate::PyResult<()> {
+                $(
+                    $module.add_function(
+                        concat!(stringify!($name), "\0"),
+                        $crate::__pyt_signed!(stringify!($name), "", [$($doc)*] ($($a: $t $(= $d)?),*)),
+                        self::$name,
+                    )?;
+                )*
+                Ok(())
+            }
+        }
+    };
+    // One function.
+    (
+        [$glue:ident $module:ident] [$($item:tt)*] [$($entry:tt)*]
+        $(#[doc = $doc:literal])*
+        $vis:vis fn $name:ident($($a:ident : $t:ty $(= $d:expr)?),* $(,)?) $(-> $ret:ty)? $body:block
+        $($rest:tt)*
+    ) => {
+        $crate::__pyt_functions! {
+            [$glue $module]
+            [$($item)* $(#[doc = $doc])* $vis fn $name($($a: $t),*) $(-> $ret)? $body]
+            [$($entry)* { $name [$($doc)*] ($($a: $t $(= $d)?),*) }]
+            $($rest)*
+        }
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_class_flag {
+    ($spec:ident subclass) => { $spec.subclass = true; };
+    ($spec:ident weakref) => { $spec.weakref = true; };
+    ($spec:ident dict) => { $spec.dict = true; };
+    ($spec:ident mutable) => { $spec.mutable = true; };
+}
+
+/// A frozen class is extracted as `&T`; a `mutable` one only through `PyRef` / `PyRefMut` (`MutableClass`).
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_class_kind {
+    ($T:ident []) => {
+        impl<'a> $crate::FromPyObject<'a> for &'a $T {
+            fn extract(__pyt_object: &'a $crate::PyObject) -> $crate::PyResult<&'a $T> {
+                $crate::class::payload::<$T>(__pyt_object)
+            }
+        }
+    };
+    ($T:ident [mutable $($rest:ident)*]) => {
+        impl $crate::class::MutableClass for $T {}
+    };
+    ($T:ident [$other:ident $($rest:ident)*]) => {
+        $crate::__pyt_class_kind!($T [$($rest)*]);
+    };
+}
+
+/// `pyclass! { mod GLUE; DOC* class Point("pydemo.Point", FLAG*) [extends [GLUE2, ..]] { METHOD* } }`.
+/// Flags: `subclass`, `weakref`, `dict`, `mutable`. `extends` names the glue modules of `pymethods!` blocks
+/// whose methods join the class.
+#[macro_export]
+macro_rules! pyclass {
+    (
+        mod $glue:ident;
+        $(#[doc = $doc:literal])*
+        class $T:ident($pyname:literal $(, $flag:ident)* $(,)?) $(extends [$($ext:ident),* $(,)?])? { $($methods:tt)* }
+    ) => {
+        impl $crate::PyClass for $T {
+            fn type_cell() -> &'static $crate::TypeCell {
+                &$glue::__PYT_TYPE
+            }
+
+            fn class_spec() -> $crate::ClassSpec {
+                $glue::__pyt_spec()
+            }
+        }
+
+        $crate::__pyt_class_kind!($T [$($flag)*]);
+
+        impl $crate::IntoPyObject for $T {
+            fn into_pyobject(self, __pyt_py: $crate::Python) -> $crate::PyResult<$crate::PyObject> {
+                let __pyt_type = <$T as $crate::PyClass>::type_object(__pyt_py)?;
+                // SAFETY: the class's own type object.
+                unsafe { $crate::class::new_instance::<$T>(__pyt_py, __pyt_type, self) }
+            }
+        }
+
+        $crate::impl_py_return!($T);
+        $crate::impl_list_item!($T);
+
+        $crate::__pyt_methods! {
+            [$T $glue __pyt_spec [concat!($pyname, "\0")] [concat!($($doc, "\n",)* "\0")] [$($flag)*] [$($($ext)*)?]]
+            [] [] []
+            $($methods)*
+        }
+    };
+}
+
+/// `pymethods! { mod GLUE2; for Point { METHOD* } }`: more methods of a class declared with
+/// `pyclass!` (which names `GLUE2` in its `extends` list), in another invocation or file. Keeps each invocation
+/// under the limits of `tools/pyext.py check-macros`.
+#[macro_export]
+macro_rules! pymethods {
+    (mod $glue:ident; for $T:ident { $($methods:tt)* }) => {
+        $crate::__pyt_methods! { [$T $glue __pyt_spec @extend] [] [] [] $($methods)* }
+    };
+}

@@ -1,0 +1,330 @@
+//! `PyObject`: an owned reference to a Python object, and the object protocol.
+//!
+//! A value of type `PyObject` owns one strong reference. A borrowed reference is a `&PyObject` made from a
+//! memory slot that holds the pointer (a trampoline parameter, an element of a `Vec<PyObject>`, the field of
+//! a wrapper), so its lifetime is the slot's. An API that has no such slot returns an owned `PyObject`.
+//! `PyObject` is not `Send`: it never leaves the thread that holds the GIL, and it must not be put in a static
+//! (`ObjCell`, `TypeCell` and `ExcCell` are for that).
+
+use crate::checked;
+use crate::class::CompareOp;
+use crate::conv::{FromPyObject, IntoPyObject};
+use crate::err::{Exc, PyErr, PyResult};
+use crate::ffi;
+use crate::python::{Python, consts};
+use crate::types::{PyDict, PyTuple};
+use std::ffi::{CStr, c_int, c_ulong};
+use std::ptr::null_mut;
+
+/// An owned (strong) reference. Never null.
+#[repr(transparent)]
+pub struct PyObject(*mut ffi::PyObject);
+
+impl Drop for PyObject {
+    fn drop(&mut self) {
+        if checked::on() {
+            checked::gil("PyObject::drop");
+            checked::alive(self.0, "PyObject::drop");
+        }
+        // SAFETY: this value owns one reference, and holding it means holding the GIL.
+        unsafe { ffi::Py_DecRef(self.0) }
+    }
+}
+
+impl Clone for PyObject {
+    fn clone(&self) -> PyObject {
+        if checked::on() {
+            checked::gil("PyObject::clone");
+        }
+        // SAFETY: the pointer is a live object and the GIL is held.
+        unsafe { ffi::Py_IncRef(self.0) };
+        PyObject(self.0)
+    }
+}
+
+impl PyObject {
+    // ---- raw pointers ----
+
+    /// # Safety
+    /// `pointer` is a new (owned) reference, or null with a Python error set.
+    pub unsafe fn from_owned_ptr_or_err(py: Python, pointer: *mut ffi::PyObject) -> PyResult<PyObject> {
+        if pointer.is_null() { Err(PyErr::fetch(py)) } else { Ok(PyObject(pointer)) }
+    }
+
+    /// # Safety
+    /// `pointer` is a new (owned) reference or null. An error that came with a null stays set.
+    pub unsafe fn from_owned_ptr_or_opt(pointer: *mut ffi::PyObject) -> Option<PyObject> {
+        if pointer.is_null() { None } else { Some(PyObject(pointer)) }
+    }
+
+    /// # Safety
+    /// `pointer` is a live object (not null); the caller keeps its own reference.
+    pub unsafe fn from_borrowed_ptr(pointer: *mut ffi::PyObject) -> PyObject {
+        // SAFETY: the caller's contract.
+        unsafe { ffi::Py_IncRef(pointer) };
+        PyObject(pointer)
+    }
+
+    /// A borrowed reference out of a slot that holds a non-null object pointer. No reference count changes.
+    ///
+    /// # Safety
+    /// The slot's object stays alive for `'a`.
+    pub unsafe fn borrowed<'a>(slot: &'a *mut ffi::PyObject) -> &'a PyObject {
+        // SAFETY: `PyObject` is a transparent wrapper of the pointer, so the slot is laid out as one.
+        unsafe { &*(slot as *const *mut ffi::PyObject as *const PyObject) }
+    }
+
+    /// The pointer, borrowed.
+    pub fn as_ptr(&self) -> *mut ffi::PyObject {
+        self.0
+    }
+
+    /// Gives the reference away (to C functions that steal one, and as a return value).
+    pub fn into_ptr(self) -> *mut ffi::PyObject {
+        let pointer = self.0;
+        std::mem::forget(self);
+        pointer
+    }
+
+    /// Holding an object implies holding the GIL, since objects are not `Send`.
+    pub fn py(&self) -> Python {
+        // SAFETY: see above.
+        unsafe { Python::assume_gil_acquired() }
+    }
+
+    // ---- identity and type ----
+
+    pub fn is(&self, other: &PyObject) -> bool {
+        self.0 == other.0
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.0 == consts::ptr(consts::NONE)
+    }
+
+    /// The object's type, borrowed (what `Py_TYPE` gives).
+    pub fn type_ptr(&self) -> *mut ffi::PyTypeObject {
+        // SAFETY: the pointer is a live object, whose head holds the type.
+        unsafe { (*self.0).ob_type }
+    }
+
+    pub fn get_type(&self) -> PyObject {
+        // SAFETY: a type object is an object, and it lives at least as long as its instance.
+        unsafe { PyObject::from_borrowed_ptr(self.type_ptr() as *mut ffi::PyObject) }
+    }
+
+    /// The type's `__name__`, or `"?"` if it cannot be read. Never an error.
+    // lint: bounded-recursion(calls str extraction, which never names a type)
+    pub fn type_name(&self) -> String {
+        // SAFETY: the type pointer of a live object is a type object.
+        let name = unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyType_GetName(self.type_ptr())) };
+        match name {
+            Ok(name) => match <&str as FromPyObject>::extract(&name) {
+                Ok(text) => String::from(text),
+                Err(_) => String::from("?"),
+            },
+            Err(_) => String::from("?"),
+        }
+    }
+
+    /// True when the object's type has `flag`, one of `ffi::Py_TPFLAGS_*_SUBCLASS` (what `PyLong_Check`,
+    /// `PyUnicode_Check`, `PyType_Check` and the like test).
+    pub fn has_type_flag(&self, flag: u32) -> bool {
+        // SAFETY: the type pointer of a live object is a type object.
+        let flags = unsafe { ffi::PyType_GetFlags(self.type_ptr()) };
+        flags & (flag as c_ulong) != 0
+    }
+
+    /// True when the object is an instance of the builtin type `which` (`ffi::PYTL_TYPE_*`) or of a subtype.
+    pub fn is_builtin(&self, which: c_int) -> bool {
+        // SAFETY: a plain C function; null for an index that is out of range.
+        let wanted = unsafe { ffi::pytl_type(which) };
+        if wanted.is_null() {
+            return false;
+        }
+        let own = self.type_ptr();
+        // SAFETY: both are type objects.
+        own == wanted || unsafe { ffi::PyType_IsSubtype(own, wanted) } != 0
+    }
+
+    /// `isinstance(self, class)`; `class` may be a type, a tuple of types or anything with `__instancecheck__`.
+    pub fn is_instance(&self, class: &PyObject) -> PyResult<bool> {
+        // SAFETY: two live objects.
+        let answer = unsafe { ffi::PyObject_IsInstance(self.0, class.0) };
+        if answer < 0 { Err(PyErr::fetch(self.py())) } else { Ok(answer != 0) }
+    }
+
+    // ---- protocol ----
+
+    pub fn getattr(&self, name: &CStr) -> PyResult<PyObject> {
+        // SAFETY: a live object and a NUL-terminated name.
+        unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyObject_GetAttrString(self.0, name.as_ptr())) }
+    }
+
+    pub fn setattr(&self, name: &CStr, value: &PyObject) -> PyResult<()> {
+        // SAFETY: two live objects and a NUL-terminated name.
+        let status = unsafe { ffi::PyObject_SetAttrString(self.0, name.as_ptr(), value.0) };
+        self.status(status)
+    }
+
+    /// `self.name = value` for a name that is only known at run time (it may hold any character).
+    pub fn setattr_str(&self, name: &str, value: &PyObject) -> PyResult<()> {
+        let name = name.into_pyobject(self.py())?;
+        // SAFETY: three live objects; `name` is a str.
+        let status = unsafe { ffi::PyObject_SetAttr(self.0, name.0, value.0) };
+        self.status(status)
+    }
+
+    /// `getattr(self, name)` for a name that is only known at run time.
+    pub fn getattr_str(&self, name: &str) -> PyResult<PyObject> {
+        let name = name.into_pyobject(self.py())?;
+        // SAFETY: two live objects; `name` is a str.
+        unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyObject_GetAttr(self.0, name.0)) }
+    }
+
+    /// `self()`.
+    pub fn call0(&self) -> PyResult<PyObject> {
+        // SAFETY: a live object.
+        unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyObject_CallNoArgs(self.0)) }
+    }
+
+    /// `self(argument)`.
+    pub fn call1<A: IntoPyObject>(&self, argument: A) -> PyResult<PyObject> {
+        let py = self.py();
+        let mut items = Vec::new();
+        items.try_reserve_exact(1)?;
+        items.push(argument.into_pyobject(py)?);
+        self.call(&PyTuple::new(py, items)?, None)
+    }
+
+    /// `self(*args, **kwargs)`.
+    pub fn call(&self, args: &PyTuple, kwargs: Option<&PyDict>) -> PyResult<PyObject> {
+        let kwargs = match kwargs {
+            Some(dict) => dict.as_object().as_ptr(),
+            None => null_mut(),
+        };
+        // SAFETY: a live callee, a tuple, and a dict or null.
+        unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyObject_Call(self.0, args.as_object().as_ptr(), kwargs)) }
+    }
+
+    /// `self.name()`.
+    pub fn call_method0(&self, name: &CStr) -> PyResult<PyObject> {
+        self.getattr(name)?.call0()
+    }
+
+    /// `self.name(argument)`.
+    pub fn call_method1<A: IntoPyObject>(&self, name: &CStr, argument: A) -> PyResult<PyObject> {
+        self.getattr(name)?.call1(argument)
+    }
+
+    pub fn repr(&self) -> PyResult<String> {
+        // SAFETY: a live object.
+        let text = unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyObject_Repr(self.0))? };
+        Ok(String::from(<&str as FromPyObject>::extract(&text)?))
+    }
+
+    pub fn str(&self) -> PyResult<String> {
+        // SAFETY: a live object.
+        let text = unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyObject_Str(self.0))? };
+        Ok(String::from(<&str as FromPyObject>::extract(&text)?))
+    }
+
+    pub fn hash(&self) -> PyResult<isize> {
+        // SAFETY: a live object.
+        let hash = unsafe { ffi::PyObject_Hash(self.0) };
+        if hash == -1 { Err(PyErr::fetch(self.py())) } else { Ok(hash) }
+    }
+
+    /// Truth value (`bool(self)`).
+    pub fn is_true(&self) -> PyResult<bool> {
+        // SAFETY: a live object.
+        let answer = unsafe { ffi::PyObject_IsTrue(self.0) };
+        if answer < 0 { Err(PyErr::fetch(self.py())) } else { Ok(answer != 0) }
+    }
+
+    /// `len(self)`.
+    pub fn len(&self) -> PyResult<usize> {
+        // SAFETY: a live object.
+        let size = unsafe { ffi::PyObject_Size(self.0) };
+        match usize::try_from(size) {
+            Ok(size) => Ok(size),
+            Err(_) => Err(PyErr::fetch(self.py())),
+        }
+    }
+
+    /// `self[key]`.
+    pub fn get_item<K: IntoPyObject>(&self, key: K) -> PyResult<PyObject> {
+        let py = self.py();
+        let key = key.into_pyobject(py)?;
+        // SAFETY: two live objects.
+        unsafe { PyObject::from_owned_ptr_or_err(py, ffi::PyObject_GetItem(self.0, key.0)) }
+    }
+
+    /// `self[key] = value`.
+    pub fn set_item<K: IntoPyObject, V: IntoPyObject>(&self, key: K, value: V) -> PyResult<()> {
+        let py = self.py();
+        let key = key.into_pyobject(py)?;
+        let value = value.into_pyobject(py)?;
+        // SAFETY: three live objects.
+        let status = unsafe { ffi::PyObject_SetItem(self.0, key.0, value.0) };
+        self.status(status)
+    }
+
+    /// `self <op> other`, whatever object the comparison gives.
+    pub fn rich_compare(&self, other: &PyObject, op: CompareOp) -> PyResult<PyObject> {
+        // SAFETY: two live objects and one of the six operator codes.
+        unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyObject_RichCompare(self.0, other.0, op.raw())) }
+    }
+
+    /// `self == other` as a truth value (identical objects are equal without a call).
+    pub fn eq(&self, other: &PyObject) -> PyResult<bool> {
+        // SAFETY: two live objects.
+        let answer = unsafe { ffi::PyObject_RichCompareBool(self.0, other.0, ffi::Py_EQ) };
+        if answer < 0 { Err(PyErr::fetch(self.py())) } else { Ok(answer != 0) }
+    }
+
+    /// Calls `visit` with each item of `iter(self)`, stopping at the first error.
+    pub fn for_each<F: FnMut(PyObject) -> PyResult<()>>(&self, mut visit: F) -> PyResult<()> {
+        let py = self.py();
+        // SAFETY: a live object.
+        let iterator = unsafe { PyObject::from_owned_ptr_or_err(py, ffi::PyObject_GetIter(self.0))? };
+        loop {
+            // SAFETY: `iterator` is an iterator; a null result is the end or an error.
+            match unsafe { PyObject::from_owned_ptr_or_opt(ffi::PyIter_Next(iterator.0)) } {
+                Some(item) => visit(item)?,
+                None if PyErr::occurred(py) => return Err(PyErr::fetch(py)),
+                None => return Ok(()),
+            }
+        }
+    }
+
+    /// `iter(self)` as a Rattle iterator of `PyResult<PyObject>`.
+    pub fn iter(&self) -> PyResult<crate::types::PyIterator> {
+        crate::types::PyIterator::from_object(self)
+    }
+
+    // lint: bounded-recursion(calls the trait's extract, a different function of the same name)
+    pub fn extract<'a, T: FromPyObject<'a>>(&'a self) -> PyResult<T> {
+        T::extract(self)
+    }
+
+    /// `TypeError: expected <wanted>, got <type name>`: what the type-checked conversions raise.
+    pub fn wrong_type(&self, wanted: &str) -> PyErr {
+        PyErr::new(Exc::TypeError, format!("expected {}, got {}", wanted, self.qualified_type_name()))
+    }
+
+    /// The type's name, after its module unless that is `builtins` (`numpy.bool`, not the bare `bool`).
+    pub fn qualified_type_name(&self) -> String {
+        let name = self.type_name();
+        // SAFETY: the type of a live object and a NUL-terminated name; a failure is fetched (and so cleared).
+        let module = unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyObject_GetAttrString(self.type_ptr() as *mut ffi::PyObject, c"__module__".as_ptr())) };
+        match module.as_ref().ok().map(|module| <&str as FromPyObject>::extract(module)) {
+            Some(Ok(module)) if module != "builtins" => format!("{}.{}", module, name),
+            _ => name,
+        }
+    }
+
+    fn status(&self, status: c_int) -> PyResult<()> {
+        if status < 0 { Err(PyErr::fetch(self.py())) } else { Ok(()) }
+    }
+}

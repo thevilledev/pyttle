@@ -1,0 +1,180 @@
+//! Scalar, text and container functions and the binding shapes of test_binding.
+//! Each type of the conversion table (docs/guide/conversions.md) has an identity function here (`id_*`), so that a test can send a value
+//! in and read it back; the binding group has the parameter shapes whose errors are golden strings, and the
+//! functions that test_binding.py gives pure-Python twins.
+
+use crate::point::Point;
+use pyttle::conv::{dict_pairs, pairs_to_dict};
+use pyttle::{PyDict, PyErr, PyList, PyModule, PyObject, PyResult, PyTuple, Python, pyfunctions};
+
+pyfunctions! {
+    mod demo_fns;
+
+    /// Adds two integers.
+    fn add(a: i64, b: i64) -> i64 {
+        a.wrapping_add(b)
+    }
+
+    /// Scales `value`, by 2 unless told otherwise.
+    fn scale(value: f64, factor: f64 = 2.0) -> f64 {
+        value * factor
+    }
+
+    fn greet(name: &str, punctuation: Option<&str> = None) -> String {
+        format!("hello, {}{}", name, punctuation.unwrap_or("!"))
+    }
+}
+
+pyfunctions! {
+    mod scalar_fns;
+
+    fn id_bool(value: bool) -> bool { value }
+    fn id_i64(value: i64) -> i64 { value }
+    fn id_i32(value: i32) -> i32 { value }
+    fn id_u32(value: u32) -> u32 { value }
+    fn id_u64(value: u64) -> u64 { value }
+    fn id_isize(value: isize) -> isize { value }
+    fn id_usize(value: usize) -> usize { value }
+    fn id_f64(value: f64) -> f64 { value }
+    /// A borrowed `str` returned as it came (the UTF-8 buffer cached in the argument).
+    fn id_str(value: &str) -> &str { value }
+    fn id_string(value: String) -> String { value }
+    fn id_bytes(value: &[u8]) -> &[u8] { value }
+    fn id_vec_u8(value: Vec<u8>) -> Vec<u8> { value }
+    fn id_object(value: PyObject) -> PyObject { value }
+    fn id_ref(value: &PyObject) -> &PyObject { value }
+    fn id_opt_i64(value: Option<i64>) -> Option<i64> { value }
+    fn id_opt_str(value: Option<&str>) -> Option<String> { value.map(String::from) }
+    fn id_tuple(value: PyTuple) -> PyTuple { value }
+    fn id_list(value: &PyList) -> PyResult<PyList> { PyList::try_from_object(value.as_object().clone()) }
+    fn unit() -> () {}
+
+    /// (bytes, chars) of a `str`: the UTF-8 length and the number of code points.
+    fn str_sizes(value: &str) -> (usize, usize) {
+        (value.len(), value.chars().count())
+    }
+
+    /// The UTF-8 encoding of a `str`, as `bytes`.
+    fn utf8(value: &str) -> Vec<u8> {
+        value.as_bytes().to_vec()
+    }
+
+    /// The integers 0 .. 255 that `bytes` hold, as a list (`Vec<i64>`, not `Vec<u8>`).
+    fn byte_values(value: Vec<u8>) -> Vec<i64> {
+        value.iter().map(|it| i64::from(*it)).collect()
+    }
+
+    /// `f64` bits as an int, to tell -0.0 and NaN payloads apart.
+    fn f64_bits(value: f64) -> u64 {
+        value.to_bits()
+    }
+}
+
+pyfunctions! {
+    mod container_fns;
+
+    fn id_vec_i64(value: Vec<i64>) -> Vec<i64> { value }
+    fn id_vec_f64(value: Vec<f64>) -> Vec<f64> { value }
+    fn id_vec_bool(value: Vec<bool>) -> Vec<bool> { value }
+    fn id_vec_str(value: Vec<String>) -> Vec<String> { value }
+    fn id_vec_bytes(value: Vec<Vec<u8>>) -> Vec<Vec<u8>> { value }
+    fn id_vec_opt(value: Vec<Option<i64>>) -> Vec<Option<i64>> { value }
+    fn id_opt_vec(value: Option<Vec<i64>>) -> Option<Vec<i64>> { value }
+    fn id_nested(value: Vec<Vec<i64>>) -> Vec<Vec<i64>> { value }
+    fn id_pairs(value: Vec<(f64, f64)>) -> Vec<(f64, f64)> { value }
+    fn id_pair(value: (i64, String)) -> (i64, String) { value }
+    fn id_triple(value: (i64, String, f64)) -> (i64, String, f64) { value }
+    fn id_quad(value: (bool, i64, Option<f64>, Vec<u8>)) -> (bool, i64, Option<f64>, Vec<u8>) { value }
+    fn id_objects(value: Vec<PyObject>) -> Vec<PyObject> { value }
+
+    /// The sum of a sequence of floats (the 10**6-element test).
+    fn sum_f64(values: Vec<f64>) -> f64 {
+        values.iter().sum()
+    }
+
+    fn sum_i64(values: Vec<i64>) -> i64 {
+        values.iter().fold(0i64, |sum, it| sum.wrapping_add(*it))
+    }
+
+    /// The sum of the coordinates of a sequence of Points: the items are taken as `Vec<PyObject>`, which keeps
+    /// them alive, and borrowed one by one.
+    fn points_sum(points: Vec<PyObject>) -> PyResult<(f64, f64)> {
+        let mut sum = (0.0, 0.0);
+        for item in &points {
+            let point: &Point = pyttle::class::payload::<Point>(item)?;
+            sum = (sum.0 + point.x, sum.1 + point.y);
+        }
+        Ok(sum)
+    }
+
+    /// A `dict` of `str` to `int` taken as pairs, each value doubled, and returned as a new `dict`.
+    fn dict_doubled(py: Python, value: &PyDict) -> PyResult<PyDict> {
+        let pairs: Vec<(String, i64)> = dict_pairs(value)?;
+        pairs_to_dict(py, pairs.into_iter().map(|(key, value)| (key, value.wrapping_mul(2))).collect())
+    }
+
+    /// A `dict` built from a sequence of (key, value) pairs.
+    fn dict_of(py: Python, pairs: Vec<(String, PyObject)>) -> PyResult<PyDict> {
+        pairs_to_dict(py, pairs)
+    }
+
+    /// The sorted keys of a `dict` of `str` to anything.
+    fn dict_keys(value: PyDict) -> PyResult<Vec<String>> {
+        let mut keys: Vec<String> = dict_pairs::<String, PyObject>(&value)?.into_iter().map(|(key, _)| key).collect();
+        keys.sort();
+        Ok(keys)
+    }
+}
+
+pyfunctions! {
+    mod binding_fns;
+
+    fn no_args() -> i64 { 42 }
+
+    /// One required parameter and two with defaults.
+    fn defaults(a: i64, b: i64 = 2, c: &str = "c") -> (i64, i64, String) {
+        (a, b, String::from(c))
+    }
+
+    fn py_first(py: Python, a: i64, b: i64 = 1) -> i64 {
+        let _ = py;
+        a.wrapping_sub(b)
+    }
+
+    fn py_middle(a: i64, py: Python, b: i64 = 1) -> i64 {
+        let _ = py;
+        a.wrapping_sub(b)
+    }
+
+    fn py_last(a: i64, b: i64 = 1, py: Python) -> i64 {
+        let _ = py;
+        a.wrapping_sub(b)
+    }
+
+    /// Mixed types for the hypothesis twin: str, usize, f64 and bool with defaults.
+    fn mixed(name: &str, count: usize, ratio: f64 = 0.5, flag: bool = false) -> (String, usize, f64, bool) {
+        (String::from(name), count, ratio, flag)
+    }
+
+    /// Six parameters, the last three with defaults.
+    fn six(a: i64, b: i64, c: i64, d: i64 = 4, e: i64 = 5, f: i64 = 6) -> Vec<i64> {
+        vec![a, b, c, d, e, f]
+    }
+
+    fn opt_kw(value: Option<i64> = None) -> Option<i64> {
+        value
+    }
+
+    /// The `n`-th character of `text` (the twin raises IndexError the same way).
+    fn char_at(text: &str, n: usize) -> PyResult<String> {
+        text.chars().nth(n).map(String::from).ok_or_else(|| PyErr::new(pyttle::Exc::IndexError, "index out of range"))
+    }
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    let _ = py;
+    demo_fns::register(module)?;
+    scalar_fns::register(module)?;
+    container_fns::register(module)?;
+    binding_fns::register(module)
+}

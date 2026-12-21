@@ -1,0 +1,48 @@
+//! Buffers: views of an exporter's memory through the buffer protocol, never NumPy's C API.
+//! `Dtype` classifies a buffer's struct-module format and item size, `Element` is what a typed view's items can
+//! be read as, and `Bool8` stands for numpy's `bool` items (those three live in `pyttle_ffi::buffer`, being
+//! pure code over `Py_buffer`); `ObjectSlot` is an item of a `dtype=object` buffer. The views (`PyBuffer`,
+//! `PyBufferMut`, `RawBuffer`) are in `buffer/view.rt`.
+
+mod export;
+mod view;
+
+pub use pyttle_ffi::buffer::{Bool8, Dtype, Element, overlaps};
+pub use export::NativeArray;
+pub use pyttle_ffi::export::{ArrayData, Exportable};
+pub use view::{PyBuffer, PyBufferMut, RawBuffer};
+
+use crate::ffi;
+use crate::object::PyObject;
+
+/// One item of a `dtype=object` buffer: a pointer owned by the exporter, possibly null. Turn it into an owned
+/// `PyObject` before any Python code can run (the array's owner may replace the item), and never touch it
+/// without the GIL.
+#[repr(transparent)]
+pub struct ObjectSlot(*mut ffi::PyObject);
+
+impl ObjectSlot {
+    /// The item as a new reference; `None` for a null slot.
+    pub fn to_object(&self) -> Option<PyObject> {
+        // SAFETY: a non-null item of a live object array is a live object, and the GIL is held (see above).
+        if self.0.is_null() { None } else { Some(unsafe { PyObject::from_borrowed_ptr(self.0) }) }
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Stores `value` (the slot takes its reference), then releases the item it held.
+    pub fn replace(&mut self, value: PyObject) {
+        let old = std::mem::replace(&mut self.0, value.into_ptr());
+        // SAFETY: the slot owned the old reference (or held null, which Py_DecRef accepts); it is released only
+        // after the slot holds the new item, so a finalizer that looks at the array sees a valid item.
+        unsafe { ffi::Py_DecRef(old) }
+    }
+}
+
+impl Element for ObjectSlot {
+    fn dtype() -> Dtype {
+        Dtype::Object
+    }
+}

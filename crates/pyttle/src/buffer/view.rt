@@ -1,0 +1,195 @@
+//! The views. `PyBuffer<T>` and `PyBufferMut<T>` ask for a C-contiguous export and check, before any slice is
+//! made, that the exporter's format, item size, length, alignment and shape agree with `T`: an exporter that
+//! lies is caught here, not by an out-of-bounds slice in a kernel. `RawBuffer` leaves the dtype to run time.
+//! Every view holds the export until it is dropped; the `Py_buffer` is boxed because the exporter keeps its
+//! address until the release.
+
+use crate::buffer::{Dtype, Element};
+use crate::checked;
+use pyttle_ffi::buffer as reads;
+use crate::conv::FromPyObject;
+use crate::err::{Exc, PyErr, PyResult};
+use crate::ffi;
+use crate::object::PyObject;
+use std::ffi::c_int;
+use std::marker::PhantomData;
+
+/// An acquired export, released on drop.
+struct View {
+    view: Box<ffi::Py_buffer>,
+    contiguous: bool,
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        if checked::on() {
+            checked::gil("PyBuffer::drop");
+        }
+        // SAFETY: the view was filled by a successful PyObject_GetBuffer and is released once.
+        unsafe { ffi::PyBuffer_Release(&raw mut *self.view) }
+    }
+}
+
+impl View {
+    /// `PyObject_GetBuffer` with `flags`; a refusal is the exporter's own exception. The length and the shape
+    /// are checked against each other (`BufferError: inconsistent buffer`).
+    fn acquire(object: &PyObject, flags: c_int) -> PyResult<View> {
+        if checked::on() {
+            checked::gil("PyBuffer::get");
+        }
+        // SAFETY: `Py_buffer` is plain data (pointers and integers); all zeroes is what PyObject_GetBuffer expects.
+        let mut view: Box<ffi::Py_buffer> = Box::new(unsafe { std::mem::zeroed() });
+        // SAFETY: a live object and a boxed view that outlives the export.
+        if unsafe { ffi::PyObject_GetBuffer(object.as_ptr(), &raw mut *view, flags) } < 0 {
+            return Err(PyErr::fetch(object.py()));
+        }
+        // SAFETY: a filled view.
+        let contiguous = unsafe { ffi::PyBuffer_IsContiguous(&raw const *view, b'C' as ffi::c_char) } != 0;
+        // Wrapped before the check, so that a refused export is released too.
+        let acquired = View { view, contiguous };
+        if !reads::consistent(&acquired.view) {
+            return Err(PyErr::new(Exc::BufferError, "inconsistent buffer"));
+        }
+        Ok(acquired)
+    }
+
+    fn format(&self) -> &[u8] { reads::format(&self.view) }
+
+    fn extents(&self, pointer: *mut isize) -> &[isize] { reads::extents(&self.view, pointer) }
+
+    fn shape(&self) -> &[isize] { self.extents(self.view.shape) }
+
+    fn items<T: Element>(&self) -> Option<&[T]> { reads::items(&self.view, self.contiguous) }
+
+    fn items_mut<T: Element>(&mut self) -> Option<&mut [T]> { reads::items_mut(&mut self.view, self.contiguous) }
+}
+
+/// A C-contiguous, native-endian, aligned, read-only view of `T` items.
+pub struct PyBuffer<T> {
+    raw: View,
+    items: PhantomData<T>,
+}
+
+impl<T: Element> PyBuffer<T> {
+    pub fn get(object: &PyObject) -> PyResult<PyBuffer<T>> {
+        typed(object, ffi::PyBUF_C_CONTIGUOUS | ffi::PyBUF_FORMAT)
+    }
+
+    pub fn as_slice(&self) -> &[T] { self.raw.items::<T>().unwrap_or(&[]) }
+
+    /// The number of items (the typed checks made them whole and aligned).
+    pub fn len(&self) -> usize { reads::items::<T>(&self.raw.view, self.raw.contiguous).map_or(0, <[T]>::len) }
+
+    pub fn ndim(&self) -> usize { self.shape().len() }
+
+    /// The extents; empty for a 0-d buffer.
+    pub fn shape(&self) -> &[isize] { self.raw.shape() }
+
+    pub fn is_readonly(&self) -> bool { self.raw.view.readonly != 0 }
+}
+
+/// The checks of a typed view: dtype, then alignment (the length and shape were checked on acquisition).
+fn typed<T: Element>(object: &PyObject, flags: c_int) -> PyResult<PyBuffer<T>> {
+    let raw = View::acquire(object, flags)?;
+    let dtype = Dtype::parse(raw.format(), raw.view.itemsize);
+    if dtype != T::dtype() || dtype.size() != std::mem::size_of::<T>() {
+        let format = String::from_utf8_lossy(raw.format()).into_owned();
+        let message = format!("buffer has format {:?} and item size {}, expected {}", format, raw.view.itemsize, T::dtype().numpy_name());
+        return Err(PyErr::new(Exc::TypeError, message));
+    }
+    if raw.items::<T>().is_none() {
+        return Err(PyErr::new(Exc::ValueError, "buffer is not aligned"));
+    }
+    Ok(PyBuffer { raw, items: PhantomData })
+}
+
+impl<'a, T: Element> FromPyObject<'a> for PyBuffer<T> {
+    fn extract(object: &'a PyObject) -> PyResult<PyBuffer<T>> {
+        PyBuffer::get(object)
+    }
+}
+
+/// A writable view: as `PyBuffer`, requested with `PyBUF_WRITABLE` (a read-only exporter refuses it).
+pub struct PyBufferMut<T> {
+    inner: PyBuffer<T>,
+}
+
+impl<T: Element> PyBufferMut<T> {
+    pub fn get(object: &PyObject) -> PyResult<PyBufferMut<T>> {
+        Ok(PyBufferMut { inner: typed(object, ffi::PyBUF_C_CONTIGUOUS | ffi::PyBUF_FORMAT | ffi::PyBUF_WRITABLE)? })
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] { self.inner.raw.items_mut::<T>().unwrap_or(&mut []) }
+
+    pub fn as_slice(&self) -> &[T] { self.inner.as_slice() }
+
+    pub fn shape(&self) -> &[isize] { self.inner.shape() }
+
+    /// True when `other` shares memory with this view: a function that writes here while reading `other`
+    /// must refuse that (`ValueError: output overlaps an input`) or work through raw pointers.
+    pub fn overlaps<U>(&self, other: &PyBuffer<U>) -> bool {
+        crate::buffer::overlaps(&self.inner.raw.view, &other.raw.view)
+    }
+}
+
+impl<'a, T: Element> FromPyObject<'a> for PyBufferMut<T> {
+    fn extract(object: &'a PyObject) -> PyResult<PyBufferMut<T>> {
+        PyBufferMut::get(object)
+    }
+}
+
+/// A view whose dtype is decided at run time (one native function for every dtype).
+pub struct RawBuffer {
+    raw: View,
+    dtype: Dtype,
+}
+
+impl RawBuffer {
+    /// A C-contiguous view, writable if asked.
+    pub fn get(object: &PyObject, writable: bool) -> PyResult<RawBuffer> {
+        let flags = ffi::PyBUF_C_CONTIGUOUS | ffi::PyBUF_FORMAT;
+        RawBuffer::get_with_flags(object, if writable { flags | ffi::PyBUF_WRITABLE } else { flags })
+    }
+
+    /// Any request (`flags` is a `PyBUF_*` combination, e.g. `PyBUF_STRIDES | PyBUF_FORMAT`). `bytes` is empty
+    /// and `slice` `None` unless the view is C-contiguous; `strides` and `as_ptr` serve the rest.
+    pub fn get_with_flags(object: &PyObject, flags: c_int) -> PyResult<RawBuffer> {
+        let raw = View::acquire(object, flags)?;
+        let dtype = Dtype::parse(raw.format(), raw.view.itemsize);
+        Ok(RawBuffer { raw, dtype })
+    }
+
+    pub fn dtype(&self) -> Dtype { self.dtype }
+
+    pub fn bytes(&self) -> &[u8] { self.raw.items::<u8>().unwrap_or(&[]) }
+
+    /// The items, if `T` is the buffer's dtype and the view is contiguous and aligned.
+    pub fn slice<T: Element>(&self) -> Option<&[T]> {
+        if T::dtype() == self.dtype { self.raw.items::<T>() } else { None }
+    }
+
+    /// As `slice`, for a writable export.
+    pub fn slice_mut<T: Element>(&mut self) -> Option<&mut [T]> {
+        if T::dtype() == self.dtype { self.raw.items_mut::<T>() } else { None }
+    }
+
+    pub fn shape(&self) -> &[isize] { self.raw.shape() }
+
+    /// Strides in bytes; empty unless the request asked for them.
+    pub fn strides(&self) -> &[isize] { self.raw.extents(self.raw.view.strides) }
+
+    pub fn itemsize(&self) -> usize { usize::try_from(self.raw.view.itemsize).unwrap_or(0) }
+
+    /// The struct-module format without the NUL (`b"B"` when the exporter gave none).
+    pub fn format(&self) -> &[u8] { self.raw.format() }
+
+    pub fn is_readonly(&self) -> bool { self.raw.view.readonly != 0 }
+
+    /// The length in bytes.
+    pub fn len(&self) -> usize { usize::try_from(self.raw.view.len).unwrap_or(0) }
+
+    pub fn is_contiguous(&self) -> bool { self.raw.contiguous }
+
+    /// The first byte (with strides, of item 0); valid while the view is held.
+    pub fn as_ptr(&self) -> *const u8 { self.raw.view.buf as *const u8 }
+}

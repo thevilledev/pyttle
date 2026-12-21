@@ -1,0 +1,118 @@
+//! `bool`, the integers and `f64`. Integers are taken through `__index__` (so numpy integers and anything
+//! with `__index__` work, `float` and `str` are `TypeError`s); a value outside the target type is an
+//! `OverflowError`. `f64` is taken through `PyFloat_AsDouble` (`float`, `int`, `__float__`, `__index__`).
+
+use crate::conv::{FromPyObject, IntoPyObject};
+use crate::err::{PyErr, PyResult};
+use crate::ffi;
+use crate::object::PyObject;
+use crate::python::{Python, consts};
+
+crate::impl_py_return!(bool, i32, i64, u32, u64, isize, usize, f64);
+crate::impl_list_item!(bool, i32, i64, u32, u64, isize, usize, f64);
+crate::__pyt_seq_item!(bool, i32, i64, u32, u64, isize, usize, f64);
+
+impl IntoPyObject for bool {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        Ok(py.bool(self))
+    }
+}
+
+impl<'a> FromPyObject<'a> for bool {
+    /// Exactly `True` or `False`: numpy's `bool_` and ints are refused on purpose.
+    fn extract(object: &'a PyObject) -> PyResult<bool> {
+        if object.as_ptr() == consts::ptr(consts::TRUE) {
+            Ok(true)
+        } else if object.as_ptr() == consts::ptr(consts::FALSE) {
+            Ok(false)
+        } else {
+            Err(object.wrong_type("bool"))
+        }
+    }
+}
+
+/// `operator.index(object)` as a new reference to an int.
+fn index(object: &PyObject) -> PyResult<PyObject> {
+    // SAFETY: a live object; the result is a new reference or null with an error set.
+    unsafe { PyObject::from_owned_ptr_or_err(object.py(), ffi::PyNumber_Index(object.as_ptr())) }
+}
+
+/// A C result that may be the error marker: `Err` only if an exception is actually set.
+fn checked<T: PartialEq>(py: Python, value: T, marker: T) -> PyResult<T> {
+    if value == marker && PyErr::occurred(py) { Err(PyErr::fetch(py)) } else { Ok(value) }
+}
+
+fn too_big(target: &str) -> PyErr {
+    PyErr::overflow_error(format!("int too big to convert to {}", target))
+}
+
+fn negative() -> PyErr {
+    PyErr::overflow_error("can't convert negative int to unsigned")
+}
+
+impl<'a> FromPyObject<'a> for i64 {
+    fn extract(object: &'a PyObject) -> PyResult<i64> {
+        let int = index(object)?;
+        // SAFETY: `int` is an int.
+        checked(object.py(), unsafe { ffi::PyLong_AsLongLong(int.as_ptr()) }, -1)
+    }
+}
+
+impl<'a> FromPyObject<'a> for u64 {
+    fn extract(object: &'a PyObject) -> PyResult<u64> {
+        let int = index(object)?;
+        // SAFETY: `int` is an int; a negative one raises OverflowError.
+        checked(object.py(), unsafe { ffi::PyLong_AsUnsignedLongLong(int.as_ptr()) }, u64::MAX)
+    }
+}
+
+impl<'a> FromPyObject<'a> for u32 {
+    fn extract(object: &'a PyObject) -> PyResult<u32> {
+        let value = i64::extract(object)?;
+        if value < 0 { Err(negative()) } else { u32::try_from(value).map_err(|_| too_big("u32")) }
+    }
+}
+
+impl<'a> FromPyObject<'a> for f64 {
+    fn extract(object: &'a PyObject) -> PyResult<f64> {
+        // SAFETY: a live object.
+        checked(object.py(), unsafe { ffi::PyFloat_AsDouble(object.as_ptr()) }, -1.0)
+    }
+}
+
+/// Types taken as a wider integer and narrowed with a range check.
+macro_rules! narrowed {
+    ($($ty:ident from $wide:ident),*) => {$(
+        impl<'a> FromPyObject<'a> for $ty {
+            fn extract(object: &'a PyObject) -> PyResult<$ty> {
+                $ty::try_from($wide::extract(object)?).map_err(|_| too_big(stringify!($ty)))
+            }
+        }
+    )*};
+}
+
+narrowed!(i32 from i64, isize from i64, usize from u64);
+
+/// `$make` builds the object from `self` (named `$value`): a new reference or null with an error set.
+macro_rules! constructed {
+    ($($ty:ty => |$value:ident| $make:expr),* $(,)?) => {$(
+        impl IntoPyObject for $ty {
+            fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+                let $value = self;
+                // SAFETY: a plain constructor of CPython; the GIL is held.
+                unsafe { PyObject::from_owned_ptr_or_err(py, $make) }
+            }
+        }
+    )*};
+}
+
+// usize and u64 have the same width on the only supported (LP64) targets, so that cast is exact.
+constructed!(
+    i64 => |value| ffi::PyLong_FromLongLong(value),
+    i32 => |value| ffi::PyLong_FromLongLong(i64::from(value)),
+    isize => |value| ffi::PyLong_FromSsize_t(value),
+    u64 => |value| ffi::PyLong_FromUnsignedLongLong(value),
+    u32 => |value| ffi::PyLong_FromUnsignedLongLong(u64::from(value)),
+    usize => |value| ffi::PyLong_FromUnsignedLongLong(value as u64),
+    f64 => |value| ffi::PyFloat_FromDouble(value),
+);

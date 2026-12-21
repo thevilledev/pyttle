@@ -1,0 +1,437 @@
+//! Errors: `PyErr` (a Python exception that is either not raised yet or was taken from the interpreter),
+//! the builtin exception classes by index, custom exception classes in `ExcCell`s, and warnings.
+
+use crate::checked;
+use crate::ffi;
+use crate::object::PyObject;
+use crate::python::Python;
+pub use pyttle_ffi::exc::Exc;
+use std::ffi::{CStr, c_char, c_int};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+enum ErrKind {
+    Builtin(Exc),
+    Custom(&'static ExcCell),
+}
+
+enum ErrState {
+    /// Not raised yet: no Python object exists. `errno` makes the arguments `(errno, message)`.
+    Lazy { kind: ErrKind, message: String, errno: Option<i32> },
+    /// Taken from the interpreter and normalized.
+    Raised { ptype: PyObject, pvalue: Option<PyObject>, ptraceback: Option<PyObject> },
+}
+
+/// A Python exception on its way to the interpreter. Not `Send`: a closure of `allow_threads` returns its own
+/// error type, which is mapped to a `PyErr` once the GIL is back.
+pub struct PyErr {
+    state: ErrState,
+    /// A `TypeError` from extracting a parameter: binary special methods answer `NotImplemented` for it.
+    argument: bool,
+}
+
+pub type PyResult<T> = Result<T, PyErr>;
+
+impl PyErr {
+    pub fn new<M: Into<String>>(kind: Exc, message: M) -> PyErr {
+        PyErr { state: ErrState::Lazy { kind: ErrKind::Builtin(kind), message: message.into(), errno: None }, argument: false }
+    }
+
+    /// An exception instance that Python code or a constructor call already built. A `TypeError` if
+    /// `exception` is not an instance of `BaseException`.
+    pub fn from_instance(py: Python, exception: PyObject) -> PyErr {
+        let _ = py;
+        if !exception.has_type_flag(ffi::Py_TPFLAGS_BASE_EXC_SUBCLASS) {
+            let message = format!("exceptions must derive from BaseException, not {}", exception.type_name());
+            return PyErr::new(Exc::TypeError, message);
+        }
+        // PyErr_Restore replaces the instance's traceback by the one it is given, so keep the present one.
+        let ptraceback = match exception.getattr(c"__traceback__") {
+            Ok(traceback) if !traceback.is_none() => Some(traceback),
+            _ => None,
+        };
+        PyErr { state: ErrState::Raised { ptype: exception.get_type(), pvalue: Some(exception), ptraceback }, argument: false }
+    }
+
+    /// `OSError(errno, message)`: CPython picks the subclass (`FileNotFoundError`, `PermissionError`, ..).
+    pub fn os_error_code<M: Into<String>>(errno: i32, message: M) -> PyErr {
+        let state = ErrState::Lazy { kind: ErrKind::Builtin(Exc::OSError), message: message.into(), errno: Some(errno) };
+        PyErr { state, argument: false }
+    }
+
+    /// Takes the interpreter's current exception. With none set, the result is a `SystemError`.
+    pub fn fetch(py: Python) -> PyErr {
+        let _ = py;
+        let mut ptype: *mut ffi::PyObject = null_mut();
+        let mut pvalue: *mut ffi::PyObject = null_mut();
+        let mut ptraceback: *mut ffi::PyObject = null_mut();
+        // SAFETY: three out-pointers to locals; the GIL is held. Each result is an owned reference or null.
+        unsafe {
+            ffi::PyErr_Fetch(&raw mut ptype, &raw mut pvalue, &raw mut ptraceback);
+            if !ptype.is_null() {
+                ffi::PyErr_NormalizeException(&raw mut ptype, &raw mut pvalue, &raw mut ptraceback);
+            }
+        }
+        // SAFETY: owned references or null, as PyErr_Fetch documents.
+        let (ptype, pvalue, ptraceback) = unsafe {
+            (
+                PyObject::from_owned_ptr_or_opt(ptype),
+                PyObject::from_owned_ptr_or_opt(pvalue),
+                PyObject::from_owned_ptr_or_opt(ptraceback),
+            )
+        };
+        match ptype {
+            Some(ptype) => PyErr { state: ErrState::Raised { ptype, pvalue, ptraceback }, argument: false },
+            None => PyErr::new(Exc::SystemError, "pyttle: no exception set"),
+        }
+    }
+
+    /// True while the interpreter has a current exception.
+    pub fn occurred(py: Python) -> bool {
+        let _ = py;
+        // SAFETY: the GIL is held.
+        !unsafe { ffi::PyErr_Occurred() }.is_null()
+    }
+
+    /// Makes it the interpreter's current exception.
+    pub fn restore(self, py: Python) {
+        let _ = py;
+        if checked::on() {
+            checked::gil("PyErr::restore");
+        }
+        match self.state {
+            ErrState::Lazy { kind, message, errno } => restore_lazy(lazy_class(&kind), &message, errno),
+            // SAFETY: PyErr_Restore steals the three references; null stands for an absent one.
+            ErrState::Raised { ptype, pvalue, ptraceback } => unsafe {
+                ffi::PyErr_Restore(
+                    ptype.into_ptr(),
+                    pvalue.map_or(null_mut(), PyObject::into_ptr),
+                    ptraceback.map_or(null_mut(), PyObject::into_ptr),
+                )
+            },
+        }
+    }
+
+    /// True when the exception is an instance of the builtin class `kind` (or of a subclass).
+    pub fn is_instance_of(&self, py: Python, kind: Exc) -> bool {
+        self.matches_ptr(py, kind.as_ptr())
+    }
+
+    /// True when the exception is an instance of `class` (a class or a tuple of classes), as `except` tests.
+    pub fn matches(&self, py: Python, class: &PyObject) -> bool {
+        self.matches_ptr(py, class.as_ptr())
+    }
+
+    fn matches_ptr(&self, _py: Python, class: *mut ffi::PyObject) -> bool {
+        let own = match &self.state {
+            ErrState::Lazy { kind, .. } => lazy_class(kind),
+            ErrState::Raised { ptype, .. } => ptype.as_ptr(),
+        };
+        // SAFETY: both pointers are live objects (or null, which is checked first); the call sets no error.
+        !own.is_null() && !class.is_null() && unsafe { ffi::PyErr_GivenExceptionMatches(own, class) } != 0
+    }
+
+    /// The message: the text given to `new`, or `str()` of a raised exception.
+    pub fn message(&self, py: Python) -> String {
+        let _ = py;
+        match &self.state {
+            ErrState::Lazy { message, .. } => message.clone(),
+            ErrState::Raised { pvalue: Some(value), .. } => value.str().unwrap_or_default(),
+            ErrState::Raised { pvalue: None, .. } => String::new(),
+        }
+    }
+
+    /// The exception instance (created now if the error was not raised yet), with its traceback attached.
+    pub fn value(self, py: Python) -> PyObject {
+        self.restore(py);
+        let PyErr { state: ErrState::Raised { ptype, pvalue, ptraceback }, .. } = PyErr::fetch(py) else {
+            return py.none(); // nothing was set: restore itself failed without leaving an error
+        };
+        let Some(value) = pvalue else { return ptype };
+        if let Some(traceback) = ptraceback {
+            if value.has_type_flag(ffi::Py_TPFLAGS_BASE_EXC_SUBCLASS) {
+                // SAFETY: an exception instance and a traceback object; the call keeps its own reference.
+                unsafe { ffi::PyException_SetTraceback(value.as_ptr(), traceback.as_ptr()) };
+            }
+        }
+        value
+    }
+
+    /// `raise self from cause`.
+    pub fn with_cause(self, py: Python, cause: PyErr) -> PyErr {
+        let value = self.value(py);
+        let cause = cause.value(py);
+        let flag = ffi::Py_TPFLAGS_BASE_EXC_SUBCLASS;
+        if value.has_type_flag(flag) && cause.has_type_flag(flag) {
+            // SAFETY: two exception instances; the call steals the reference to the cause.
+            unsafe { ffi::PyException_SetCause(value.as_ptr(), cause.into_ptr()) };
+        }
+        PyErr::from_instance(py, value)
+    }
+
+    /// Marks a `TypeError` that came from extracting the parameter `name`; a lazy one also gets the prefix
+    /// `argument 'name': `. Other errors pass unchanged.
+    pub fn for_argument(self, py: Python, name: &str) -> PyErr {
+        if !self.is_instance_of(py, Exc::TypeError) {
+            return self;
+        }
+        match self.state {
+            ErrState::Lazy { kind, message, errno } => {
+                let message = format!("argument '{}': {}", name, message);
+                PyErr { state: ErrState::Lazy { kind, message, errno }, argument: true }
+            }
+            state => PyErr { state, argument: true },
+        }
+    }
+
+    /// True for an error that `for_argument` marked.
+    pub fn is_argument(&self) -> bool {
+        self.argument
+    }
+
+    pub fn type_error<M: Into<String>>(message: M) -> PyErr {
+        PyErr::new(Exc::TypeError, message)
+    }
+
+    pub fn value_error<M: Into<String>>(message: M) -> PyErr {
+        PyErr::new(Exc::ValueError, message)
+    }
+
+    pub fn runtime_error<M: Into<String>>(message: M) -> PyErr {
+        PyErr::new(Exc::RuntimeError, message)
+    }
+
+    pub fn index_error<M: Into<String>>(message: M) -> PyErr {
+        PyErr::new(Exc::IndexError, message)
+    }
+
+    pub fn key_error<M: Into<String>>(message: M) -> PyErr {
+        PyErr::new(Exc::KeyError, message)
+    }
+
+    pub fn overflow_error<M: Into<String>>(message: M) -> PyErr {
+        PyErr::new(Exc::OverflowError, message)
+    }
+
+    pub fn os_error<M: Into<String>>(message: M) -> PyErr {
+        PyErr::new(Exc::OSError, message)
+    }
+
+    pub fn memory_error<M: Into<String>>(message: M) -> PyErr {
+        PyErr::new(Exc::MemoryError, message)
+    }
+
+    pub fn system_error<M: Into<String>>(message: M) -> PyErr {
+        PyErr::new(Exc::SystemError, message)
+    }
+}
+
+/// The class of an error that is not raised yet, borrowed; null for a cell that holds no class.
+fn lazy_class(kind: &ErrKind) -> *mut ffi::PyObject {
+    match kind {
+        ErrKind::Builtin(kind) => kind.as_ptr(),
+        ErrKind::Custom(cell) => cell.as_ptr(),
+    }
+}
+
+/// Raises `class(message)`, or `class(errno, message)`. The message goes through a `str` object, so it may
+/// hold NUL characters.
+fn restore_lazy(class: *mut ffi::PyObject, message: &str, errno: Option<i32>) {
+    if class.is_null() {
+        // SAFETY: a builtin class and a NUL-terminated literal.
+        unsafe { ffi::PyErr_SetString(Exc::SystemError.as_ptr(), c"pyttle: exception class was not created".as_ptr()) };
+        return;
+    }
+    if class == Exc::UnicodeDecodeError.as_ptr() {
+        return restore_decode_error(message);
+    }
+    // SAFETY: the pointer and length describe `message`; every later call gets live objects, and each
+    // reference made here is released here. A null result leaves that call's own error set.
+    unsafe {
+        let text = ffi::PyUnicode_FromStringAndSize(message.as_ptr() as *const c_char, message.len() as isize);
+        if text.is_null() {
+            return;
+        }
+        let Some(code) = errno else {
+            ffi::PyErr_SetObject(class, text);
+            ffi::Py_DecRef(text);
+            return;
+        };
+        let code = ffi::PyLong_FromLongLong(i64::from(code));
+        let arguments = ffi::PyTuple_New(2);
+        if code.is_null() || arguments.is_null() {
+            ffi::Py_DecRef(code);
+            ffi::Py_DecRef(arguments);
+            ffi::Py_DecRef(text);
+            return;
+        }
+        // PyTuple_SetItem steals the item, also when it fails.
+        if ffi::PyTuple_SetItem(arguments, 0, code) == 0 && ffi::PyTuple_SetItem(arguments, 1, text) == 0 {
+            ffi::PyErr_SetObject(class, arguments);
+        }
+        ffi::Py_DecRef(arguments);
+    }
+}
+
+/// `UnicodeDecodeError` takes five arguments: `(encoding, object, start, end, reason)`.
+// lint: bounded-recursion(the error restored here is never a UnicodeDecodeError again)
+fn restore_decode_error(message: &str) {
+    // SAFETY: called by `restore`, which holds the GIL.
+    let py = unsafe { Python::assume_gil_acquired() };
+    match decode_error(py, message) {
+        Ok(instance) => PyErr::from_instance(py, instance).restore(py),
+        Err(error) => error.restore(py),
+    }
+}
+
+fn decode_error(py: Python, message: &str) -> PyResult<PyObject> {
+    use crate::conv::IntoPyObject;
+    let bytes = crate::types::PyBytes::new(py, &[])?.into_object();
+    let args = vec!["utf-8".into_pyobject(py)?, bytes, 0usize.into_pyobject(py)?, 0usize.into_pyobject(py)?, message.into_pyobject(py)?];
+    // SAFETY: a builtin class, which lives forever.
+    let class = unsafe { PyObject::from_borrowed_ptr(Exc::UnicodeDecodeError.as_ptr()) };
+    class.call(&crate::types::PyTuple::new(py, args)?, None)
+}
+
+/// A custom exception class, created once at module init:
+/// `pub static MY_ERROR: ExcCell = ExcCell::new();`. The cell keeps its class for the life of the process.
+pub struct ExcCell {
+    class: AtomicPtr<ffi::PyObject>,
+}
+
+impl ExcCell {
+    pub const fn new() -> ExcCell {
+        ExcCell { class: AtomicPtr::new(null_mut()) }
+    }
+
+    /// Creates the class (`name` is `"module.Name"`, dots allowed in the module part) as a subclass of a
+    /// builtin exception. Later calls return the class made first.
+    pub fn create(&'static self, py: Python, name: &'static CStr, doc: &'static CStr, base: Exc) -> PyResult<PyObject> {
+        self.create_from(py, name, doc, base.as_ptr())
+    }
+
+    /// The same with any exception class (or tuple of classes) as base.
+    pub fn create_with_base(
+        &'static self,
+        py: Python,
+        name: &'static CStr,
+        doc: &'static CStr,
+        base: &PyObject,
+    ) -> PyResult<PyObject> {
+        self.create_from(py, name, doc, base.as_ptr())
+    }
+
+    fn create_from(&'static self, py: Python, name: &'static CStr, doc: &'static CStr, base: *mut ffi::PyObject) -> PyResult<PyObject> {
+        if let Some(made) = self.get(py) {
+            return Ok(made);
+        }
+        let doc = if doc.to_bytes().is_empty() { std::ptr::null() } else { doc.as_ptr() };
+        // SAFETY: NUL-terminated texts, a live base (checked by the callee), no dict.
+        let class = unsafe {
+            PyObject::from_owned_ptr_or_err(py, ffi::PyErr_NewExceptionWithDoc(name.as_ptr(), doc, base, null_mut()))?
+        };
+        // Creating the class runs Python code (`__init_subclass__` of a base), which may have filled the cell
+        // already: the class stored first stays, so every caller sees one class.
+        if let Some(made) = self.get(py) {
+            return Ok(made);
+        }
+        self.class.store(class.clone().into_ptr(), Ordering::Relaxed); // this reference is kept for ever
+        Ok(class)
+    }
+
+    /// Uses a class that Python code defined. A class held before is released.
+    pub fn adopt(&'static self, py: Python, class: PyObject) {
+        let _ = py;
+        let previous = self.class.swap(class.into_ptr(), Ordering::Relaxed);
+        // SAFETY: the cell owned one reference to the previous class (or held null), and the GIL is held.
+        drop(unsafe { PyObject::from_owned_ptr_or_opt(previous) });
+    }
+
+    /// An error of this class, not raised yet.
+    pub fn err<M: Into<String>>(&'static self, message: M) -> PyErr {
+        PyErr { state: ErrState::Lazy { kind: ErrKind::Custom(self), message: message.into(), errno: None }, argument: false }
+    }
+
+    /// The class as a new reference, or `None` before `create` / `adopt`.
+    pub fn get(&'static self, py: Python) -> Option<PyObject> {
+        let _ = py;
+        let class = self.as_ptr();
+        // SAFETY: a non-null pointer in the cell is a class that the cell keeps alive.
+        if class.is_null() { None } else { Some(unsafe { PyObject::from_borrowed_ptr(class) }) }
+    }
+
+    /// The class, borrowed, or null. Valid until the next `adopt`: use it at once, with the GIL held.
+    pub fn as_ptr(&self) -> *mut ffi::PyObject {
+        self.class.load(Ordering::Relaxed)
+    }
+}
+
+/// Issues a warning of class `category`. An error when warnings are turned into exceptions.
+pub fn warn(py: Python, category: Exc, message: &str, stack_level: isize) -> PyResult<()> {
+    // PyErr_WarnEx takes a C string: a NUL inside the message would cut it short, so it is left out.
+    let mut text: Vec<u8> = Vec::new();
+    text.try_reserve_exact(message.len().saturating_add(1))?;
+    text.extend(message.bytes().filter(|byte| *byte != 0));
+    text.push(0);
+    // SAFETY: a builtin class and a NUL-terminated buffer that outlives the call.
+    let status = unsafe { ffi::PyErr_WarnEx(category.as_ptr(), text.as_ptr() as *const c_char, stack_level) };
+    if status < 0 { Err(PyErr::fetch(py)) } else { Ok(()) }
+}
+
+impl From<std::str::Utf8Error> for PyErr {
+    fn from(error: std::str::Utf8Error) -> PyErr {
+        PyErr::new(Exc::ValueError, error.to_string())
+    }
+}
+
+impl From<std::string::FromUtf8Error> for PyErr {
+    fn from(error: std::string::FromUtf8Error) -> PyErr {
+        PyErr::new(Exc::ValueError, error.to_string())
+    }
+}
+
+impl From<std::collections::TryReserveError> for PyErr {
+    fn from(error: std::collections::TryReserveError) -> PyErr {
+        PyErr::new(Exc::MemoryError, error.to_string())
+    }
+}
+
+impl From<std::ffi::NulError> for PyErr {
+    fn from(error: std::ffi::NulError) -> PyErr {
+        PyErr::new(Exc::ValueError, error.to_string())
+    }
+}
+
+impl From<std::num::ParseIntError> for PyErr {
+    fn from(error: std::num::ParseIntError) -> PyErr {
+        PyErr::new(Exc::ValueError, error.to_string())
+    }
+}
+
+impl From<std::num::ParseFloatError> for PyErr {
+    fn from(error: std::num::ParseFloatError) -> PyErr {
+        PyErr::new(Exc::ValueError, error.to_string())
+    }
+}
+
+/// With an OS error number the class is the one CPython picks for it (`open` of a missing file raises
+/// `FileNotFoundError`); otherwise the error's kind decides.
+impl From<std::io::Error> for PyErr {
+    fn from(error: std::io::Error) -> PyErr {
+        use std::io::ErrorKind;
+        let text = error.to_string();
+        if let Some(code) = error.raw_os_error() {
+            return PyErr::os_error_code(code, text);
+        }
+        let kind = match error.kind() {
+            ErrorKind::NotFound => Exc::FileNotFoundError,
+            ErrorKind::PermissionDenied => Exc::PermissionError,
+            ErrorKind::AlreadyExists => Exc::FileExistsError,
+            ErrorKind::UnexpectedEof => Exc::EOFError,
+            ErrorKind::InvalidInput | ErrorKind::InvalidData => Exc::ValueError,
+            ErrorKind::OutOfMemory => Exc::MemoryError,
+            _ => Exc::OSError,
+        };
+        PyErr::new(kind, text)
+    }
+}

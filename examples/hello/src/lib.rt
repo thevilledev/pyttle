@@ -1,0 +1,73 @@
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+//! hello: functions, default values, `*args`, containers, and errors of three kinds.
+
+// The Rattle global allocator. A line that ends in `// @rattle` is left out of the rustc build, and only the
+// root crate of an extension has these three.
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+use pyttle::{Exc, ExcCell, PyErr, PyModule, PyResult, Python, VarArgs, pyfunctions, pymodule};
+use std::collections::BTreeMap;
+
+/// A Python exception class of this module's own. The module's init function creates it.
+static CONFIG_ERROR: ExcCell = ExcCell::new();
+
+pyfunctions! {
+    mod hello_fns;
+
+    /// Greets someone.
+    fn greet(name: &str, punctuation: &str = "!") -> String {
+        format!("Hello, {}{}", name, punctuation)
+    }
+
+    /// How often each word occurs.
+    fn word_counts(text: &str) -> BTreeMap<String, i64> {
+        let mut counts = BTreeMap::new();
+        for word in text.split_whitespace() {
+            let count = counts.entry(String::from(word)).or_insert(0i64);
+            *count = count.wrapping_add(1);
+        }
+        counts
+    }
+
+    /// The mean of any number of floats.
+    fn mean(values: VarArgs) -> PyResult<f64> {
+        let mut sum = 0.0;
+        for item in values.0.as_object().iter()? {
+            sum += item?.extract::<f64>()?;
+        }
+        if values.0.len() == 0 {
+            return Err(PyErr::new(Exc::ValueError, "mean of no values"));
+        }
+        Ok(sum / values.0.len() as f64)
+    }
+
+    /// Reads `key = number` lines. A malformed line raises ConfigError; an error of the standard library, here
+    /// a number that does not parse, becomes the Python exception that fits it (ValueError).
+    fn parse_config(text: &str) -> PyResult<BTreeMap<String, i64>> {
+        let mut settings = BTreeMap::new();
+        for (index, line) in text.lines().enumerate() {
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(CONFIG_ERROR.err(format!("line {}: expected `key = number`", index + 1)));
+            };
+            settings.insert(String::from(key.trim()), value.trim().parse::<i64>()?);
+        }
+        Ok(settings)
+    }
+
+    /// The first line of a text file. A missing file raises FileNotFoundError, through `?` on an `io::Error`.
+    fn first_line(path: &str) -> PyResult<Option<String>> {
+        let text = std::fs::read_to_string(path)?;
+        Ok(text.lines().next().map(String::from))
+    }
+}
+
+fn hello_init(py: Python, module: &PyModule) -> PyResult<()> {
+    hello_fns::register(module)?;
+    module.add(c"ConfigError", CONFIG_ERROR.create(py, c"hello.ConfigError", c"A malformed line.", Exc::ValueError)?)?;
+    module.add(c"VERSION", "1.0")
+}
+
+pymodule!(PyInit_hello, "hello", "Functions and errors: the first pyttle example.", hello_init);

@@ -1,0 +1,182 @@
+# pyttle
+
+pyttle lets you write Python extension modules in [Rattle](https://github.com/anthropics/rattle), the way
+[PyO3](https://pyo3.rs) does it for Rust.
+
+Rattle is a young language that looks much like Rust. It has a compiler of its own, for x86-64 Linux, and is built
+for proving programs correct. pyttle is a small framework that turns Rattle functions and types into Python functions
+and classes. Its crates are written in the part of Rattle that rustc also accepts, so you can try everything with an
+ordinary Rust toolchain first.
+
+> **An experiment.** Use it to learn from, not in production. It is not affiliated with PyO3 or with Anthropic, and
+> it is not published on PyPI or crates.io.
+
+## What it looks like
+
+This is a whole module, `sketch`:
+
+<!-- module: sketch -->
+```rust
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+use pyttle::{Exc, PyErr, PyModule, PyResult, Python, pyclass, pyfunctions, pymodule};
+
+pyfunctions! {
+    mod sketch_fns;
+
+    /// Greets someone.
+    fn greet(name: &str, punctuation: &str = "!") -> String {
+        format!("Hello, {}{}", name, punctuation)
+    }
+}
+
+pub struct Circle { radius: f64 }
+
+pyclass! {
+    mod circle_glue;
+    /// A circle around the origin.
+    class Circle("sketch.Circle") {
+        #[new]
+        fn new(radius: f64) -> PyResult<Circle> {
+            if radius < 0.0 {
+                return Err(PyErr::new(Exc::ValueError, "the radius must not be negative"));
+            }
+            Ok(Circle { radius })
+        }
+
+        #[getter]
+        fn area(&self) -> f64 { std::f64::consts::PI * self.radius * self.radius }
+
+        fn __contains__(&self, point: (f64, f64)) -> bool {
+            point.0 * point.0 + point.1 * point.1 <= self.radius * self.radius
+        }
+    }
+}
+
+fn sketch_init(_py: Python, module: &PyModule) -> PyResult<()> {
+    sketch_fns::register(module)?;
+    module.add_class::<Circle>()
+}
+
+pymodule!(PyInit_sketch, "sketch", "A circle and a greeting.", sketch_init);
+```
+
+And this is Python using it:
+
+<!-- session: sketch -->
+```pycon
+>>> import sketch
+>>> sketch.greet("Rattle")
+'Hello, Rattle!'
+>>> circle = sketch.Circle(2)
+>>> circle.area, (1, 1) in circle
+(12.566370614359172, True)
+>>> sketch.Circle(-1)
+Traceback (most recent call last):
+  ...
+ValueError: the radius must not be negative
+```
+
+The test suite builds and runs this page's code, like all code in the documentation.
+
+## Quick start
+
+You need Linux on x86-64, Python 3.11 to 3.13 with its headers (`python3-dev`), a C compiler as `cc`, and a Rust
+toolchain (tested with 1.97).
+
+```sh
+git clone https://github.com/thevilledev/rattle-pyo3 pyttle && cd pyttle
+python3 -m venv .venv && . .venv/bin/activate
+python3 -m pip install pytest numpy
+
+python3 tools/pyext.py build hello                          # rustc is the default backend
+PYTHONPATH=build/py/shadow python3 examples/hello/demo.py
+
+python3 tools/pyext.py test examples                        # build and test all five examples
+```
+
+Then follow the [tutorial](docs/getting-started.md), which starts a module of your own in an empty folder.
+
+### With the Rattle compiler
+
+The Rattle compiler is the real target. It has to be bootstrapped from source, which takes
+hours and 32 GiB of memory ([steps](docs/building.md#the-rattle-backend)). With a compiler at hand:
+
+```sh
+sh tools/rattle-std.sh /path/to/rattle ../rattle-std        # collects its standard library, prints the next line
+export RATTLE=/path/to/rattle/rattle/build/rattle RATTLE_STD=/path/to/rattle-std
+python3 tools/pyext.py test examples --backend rattle
+```
+
+Both backends compile the same sources and must pass the same tests.
+
+## Features
+
+- Functions with defaults, keyword arguments, `*args`, `**kwargs`, docstrings and `inspect` signatures.
+- Classes with constructors, properties, static and class methods, special methods, Python subclassing, weak
+  references, and mutable classes guarded at run time.
+- Conversions for numbers, text, bytes, options, tuples, lists, dicts and sets, and for your own types.
+- Exceptions: every builtin you are likely to need, classes of your own, `?` on standard errors.
+- NumPy arrays in and out without copies, through the buffer protocol.
+- Releasing the GIL, Ctrl-C handling, and a guard against runaway recursion between Python and native code.
+- One binary for Python 3.11 to 3.13 (limited API, `abi3`).
+- Build and test tools that need only Python's standard library, and pytest for the tests.
+
+## Compared with PyO3
+
+| PyO3 | pyttle |
+|---|---|
+| `#[pyfunction]`, `#[pyclass]`, `#[pymethods]`, `#[pymodule]` | `pyfunctions!`, `pyclass!`, `pymethods!`, `pymodule!` (Rattle has no procedural macros) |
+| `#[pyo3(signature = ..)]` | defaults in the parameter list, `VarArgs`, `VarKwargs` |
+| `Bound<'py, T>`, `Py<T>`, `Python<'py>` | `&PyObject`, `PyObject`, `Python` without a lifetime |
+| `#[pyclass(frozen)]` or not | frozen by default, flag `mutable` |
+| `rust-numpy` | the buffer protocol: `PyBuffer`, `NativeArray` |
+| maturin | `tools/pyext.py` (no wheels) |
+
+Missing: panics as exceptions, `__traverse__`, inheritance between native classes, attaching native threads to
+Python, async, the free-threaded build, PyPy, and any platform but x86-64 Linux. The [full comparison](docs/pyo3.md)
+has the details.
+
+## Limits you should know
+
+- **Rattle's verification guarantees do not apply here.** The crates carry no Rattle contracts, and Rattle builds are
+  linked with `--unproved`. What stands behind this code is tests, not proofs. Rattle's own documentation says of
+  unproved builds that it makes no guarantees, and that even safe code can corrupt memory.
+- **A panic ends the Python process**, and so does running out of memory in an ordinary allocation. There is no
+  `PanicException`. Return errors instead; [Errors](docs/guide/errors.md#panics) says how to stay clear.
+- Rattle is a research preview ("not maintained", its README says), and this repository was tested with one revision
+  of it.
+
+## Documentation
+
+- [Getting started](docs/getting-started.md): from an empty folder to an imported module
+- [Guide](docs/guide/README.md): functions, classes, errors, conversions, NumPy, threads, memory
+- [Examples](examples/README.md): five small modules
+- [Building](docs/building.md): both backends, the manifest, all tools
+- [Architecture](docs/architecture.md): how it works, from the macros to the C API
+- [PyO3 comparison](docs/pyo3.md)
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `crates/pyttle` | the framework: objects, conversions, classes, macros, and a small C shim (`csrc/pyshim.c`) |
+| `crates/pyttle_ffi` | the raw layer: imported C-API functions, constants, struct layouts |
+| `crates/pydemo` | the test extension; every feature has a function or class here |
+| `examples` | the example modules |
+| `tests` | `py/pydemo` (the suite of the test extension), `tools`, `docs` |
+| `tools` | build, test and check tools |
+| `docs` | the documentation |
+| `rattle.toml` | the manifest: which crates there are |
+
+`sh tools/check.sh` runs every check and test of the repository.
+
+## License
+
+[Apache License 2.0](LICENSE). Copyright 2026 thevilledev. [NOTICE](NOTICE) says what a built module contains besides
+this code.

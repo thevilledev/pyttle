@@ -1,0 +1,83 @@
+// lint-case: profile=base
+//! Code rustc accepts but Rattle's std refuses (docs/architecture.md); test code included.
+
+pub struct Count {
+    n: u32,
+}
+
+impl Iterator for Count {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        None
+    }
+
+    fn fold<B, F: FnMut(B, u32) -> B>(self, init: B, _f: F) -> B { //~ final-method
+        init
+    }
+}
+
+impl Clone for Count {
+    fn clone(&self) -> Count {
+        Count { n: self.n }
+    }
+
+    fn clone_from(&mut self, other: &Count) { //~ final-method
+        self.n = other.n;
+    }
+}
+
+impl std::fmt::Write for Count {
+    fn write_str(&mut self, _s: &str) -> std::fmt::Result {
+        Ok(())
+    }
+
+    fn write_fmt(&mut self, _args: std::fmt::Arguments<'_>) -> std::fmt::Result { //~ final-method
+        Ok(())
+    }
+}
+
+impl PartialEq for Count {
+    fn eq(&self, other: &Count) -> bool {
+        self.n == other.n
+    }
+
+    fn ne(&self, other: &Count) -> bool { //~ final-method
+        self.n != other.n
+    }
+}
+
+impl PartialOrd for Count {
+    fn partial_cmp(&self, other: &Count) -> Option<std::cmp::Ordering> {
+        Some(self.n.cmp(&other.n))
+    }
+
+    fn lt(&self, other: &Count) -> bool { //~ final-method
+        self.n < other.n
+    }
+}
+
+impl std::io::Read for Count {
+    fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+
+    fn by_ref(&mut self) -> &mut Count { //~ final-method
+        self
+    }
+}
+
+pub fn bytes_of(v: &[u64]) -> usize {
+    std::mem::size_of_val(v) //~ forbidden
+}
+
+pub fn leak_name(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str()) //~ forbidden
+}
+
+#[cfg(test)]
+mod t {
+    fn width(v: &[u32]) -> usize {
+        core::mem::size_of_val::<[u32]>(v) //~ forbidden
+    }
+}

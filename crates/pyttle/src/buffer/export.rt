@@ -1,0 +1,106 @@
+//! `NativeArray`: a class that owns a `Vec<T>` and exports it through the
+//! buffer protocol, so `np.asarray(obj)` is a zero-copy, writable view that keeps the exporter alive. The items
+//! are never resized after construction, so the addresses handed out stay valid until the object dies, and
+//! CPython keeps the object alive while any view exists. Layout and view filling are in
+//! `pyttle_ffi::export`.
+
+use crate::class::{self, ClassSpec, PyClass, TypeCell};
+use crate::err::{Exc, PyErr, PyResult};
+use crate::ffi;
+use crate::object::PyObject;
+use crate::python::Python;
+use pyttle_ffi::export::{ArrayData, Exportable, Layout, fill_view};
+use std::cell::Cell;
+use std::ffi::{CStr, c_int, c_void};
+
+/// An exporter of owned items in C order.
+pub struct NativeArray {
+    /// The first item, taken from the vector before it was moved into `data`.
+    buf: *mut c_void,
+    layout: Layout,
+    format: &'static CStr,
+    exports: Cell<isize>,
+    data: ArrayData,
+}
+
+static NATIVE_ARRAY: TypeCell = TypeCell::new();
+
+impl NativeArray {
+    /// A `pyttle.NativeArray` that owns `items` as an array of `shape` (C order; an empty shape is a 0-d array
+    /// of one item). `ValueError` when the shape's product is not the number of items.
+    pub fn from_vec<T: Exportable>(py: Python, items: Vec<T>, shape: &[usize]) -> PyResult<PyObject> {
+        let layout = Layout::new(items.len(), std::mem::size_of::<T>(), shape).map_err(|message| PyErr::new(Exc::ValueError, message))?;
+        let mut items = items;
+        let buf = items.as_mut_ptr() as *mut c_void;
+        let value = NativeArray { buf, layout, format: T::format(), exports: Cell::new(0), data: T::into_data(items) };
+        let class = NativeArray::type_object(py)?;
+        // SAFETY: the class's own type object.
+        unsafe { class::new_instance::<NativeArray>(py, class, value) }
+    }
+
+    /// Views of this array that are not released yet.
+    pub fn exports(&self) -> isize {
+        self.exports.get()
+    }
+
+    pub fn shape(&self) -> &[isize] {
+        self.layout.shape.as_slice()
+    }
+
+    /// The items, whatever their type (for code that owns the array and wants them back).
+    pub fn data(&self) -> &ArrayData {
+        &self.data
+    }
+}
+
+impl PyClass for NativeArray {
+    fn type_cell() -> &'static TypeCell {
+        &NATIVE_ARRAY
+    }
+
+    fn class_spec() -> ClassSpec {
+        let mut spec = ClassSpec::new("pyttle.NativeArray\0", "An array owned by native code, exported through the buffer protocol.\0", dealloc);
+        spec.set_buffer(getbuffer, releasebuffer);
+        spec.getter("exports\0", "Views that are not released yet.\0", exports);
+        spec
+    }
+}
+
+extern "C" fn dealloc(object: *mut ffi::PyObject) {
+    // SAFETY: CPython calls tp_dealloc once, for an instance with no reference left (a view holds one).
+    unsafe { class::dealloc::<NativeArray>(object) }
+}
+
+extern "C" fn getbuffer(object: *mut ffi::PyObject, view: *mut ffi::Py_buffer, flags: c_int) -> c_int {
+    // SAFETY: CPython holds the GIL while it asks for a buffer.
+    let py = unsafe { Python::assume_gil_acquired() };
+    if view.is_null() {
+        return crate::callback::ret_int(py, Err(PyErr::new(Exc::BufferError, "NativeArray: NULL view")));
+    }
+    // SAFETY: the caller's view; a refused request must leave `obj` null.
+    unsafe { (*view).obj = std::ptr::null_mut() };
+    // SAFETY: `object` is the live exporter.
+    let result = class::payload::<NativeArray>(unsafe { PyObject::borrowed(&object) }).and_then(|this| {
+        let count = this.exports.get().checked_add(1).ok_or_else(|| PyErr::new(Exc::BufferError, "too many exports"))?;
+        // SAFETY: a writable view, the exporter that owns `buf`, `layout` and `format`, and the GIL.
+        unsafe { fill_view(view, object, this.buf, &this.layout, this.format, flags) }.map_err(|message| PyErr::new(Exc::BufferError, message))?;
+        this.exports.set(count);
+        Ok(())
+    });
+    crate::callback::ret_int(py, result)
+}
+
+extern "C" fn releasebuffer(object: *mut ffi::PyObject, _view: *mut ffi::Py_buffer) {
+    // SAFETY: `object` is the live exporter (the view still holds its reference).
+    if let Ok(this) = class::payload::<NativeArray>(unsafe { PyObject::borrowed(&object) }) {
+        this.exports.set((this.exports.get() - 1).max(0));
+    }
+}
+
+extern "C" fn exports(object: *mut ffi::PyObject, _closure: *mut c_void) -> *mut ffi::PyObject {
+    // SAFETY: CPython holds the GIL while it calls a getter.
+    let py = unsafe { Python::assume_gil_acquired() };
+    // SAFETY: `object` is the live instance of the getter call.
+    let count = class::payload::<NativeArray>(unsafe { PyObject::borrowed(&object) }).map(|this| this.exports.get() as i64);
+    crate::callback::ret(py, count)
+}

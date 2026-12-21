@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+//! Library of the tools self-test workspace.
+
+/// `2 x + 1`, wrapping: what `fx.answer` and `fxbin` report.
+pub fn answer(x: i64) -> i64 {
+    x.wrapping_mul(2).wrapping_add(1)
+}
+
+#[cfg(test)]
+mod t {
+    #[test]
+    fn answer() {
+        assert_eq!(super::answer(20), 41);
+    }
+}

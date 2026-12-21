@@ -1,0 +1,150 @@
+# Architecture
+
+How a Rattle function becomes something Python can call. You do not need this page to use pyttle; it is for reading
+or changing it.
+
+## The layers
+
+```text
+your crate          pyfunctions! { .. }   pyclass! { .. }   pymodule!(..)
+                         | macros write extern "C" entry points and registration code
+crates/pyttle       args (binder)   conv   class   buffer   err   callback   module
+                    Python (GIL token)   PyObject, PyDict, .. (references)
+                         |
+crates/pyttle_ffi   api.rt: 134 imported C functions    consts.rt    struct layouts
+                         |                                   |
+                    libpython (limited API)          csrc/pyshim.c: 14 C functions
+```
+
+**`crates/pyttle_ffi`** is the raw layer. Only raw pointers, integers, floats and `extern "C" fn` pointers cross it.
+It also holds pure code over the C structs, such as deciding the dtype of a buffer.
+
+**`crates/pyttle`** is the framework. `ffi` re-exports the raw layer, so your crate depends on `pyttle` alone.
+
+**`crates/pydemo`** is the test extension. Every feature has a function or class in it, and tests in `tests/py/pydemo`.
+
+## One call, step by step
+
+For `greet("you")`, CPython calls the entry point that `pyfunctions!` wrote (its convention is
+`METH_FASTCALL | METH_KEYWORDS`). The entry point
+
+1. makes the GIL token `py`, since CPython holds the GIL while it calls a builtin;
+2. counts itself in the per-thread nesting counter (`callback::enter`), and raises `RecursionError` past the limit;
+3. binds the arguments to one slot per parameter (`args`), without allocating when the call fits;
+4. converts each slot with `FromPyObject::extract`, or evaluates the default;
+5. calls your function;
+6. converts the result with `PyReturn` and hands the reference to CPython. An `Err` is raised, and NULL returned.
+
+Methods do the same after borrowing the value of `self`.
+
+## The macros
+
+They are `macro_rules!` macros that read one function or method at a time, because Rattle has no procedural macros.
+Two consequences are visible in their use: identifiers cannot be pasted together, so you name the glue module and the
+init symbol yourself; and each step re-emits what was gathered before it, so an invocation has a size limit
+(40 items, 32 KiB), and crate roots raise rustc's `recursion_limit`.
+
+Your functions are emitted unchanged. The entry point of `f` is another `f` inside the glue module.
+
+## The C shim
+
+`crates/pyttle/csrc/pyshim.c` has what Rattle cannot do, or should not:
+
+- **Data symbols.** `Py_None`, `PyExc_ValueError` and `PyLong_Type` are variables of the interpreter, and Rattle cannot
+  import variables. The shim returns their addresses.
+- **Macros and layouts** that only the headers know, such as `PyModuleDef`. Static assertions compare the layouts that
+  the Rattle side mirrors.
+- **C-callable function addresses.** A function pointer taken in Rattle is not what C can call. Passing it through a
+  foreign function converts it, so the shim has an identity function that is imported once per signature.
+- **GC slots** (`tp_traverse`), which call a function pointer that CPython passes in.
+- **Releasing the GIL at shutdown.** Before Python 3.14, a thread that asks for the GIL while the interpreter exits is
+  ended with `pthread_exit`, which must not unwind through Rattle code. The shim parks such a thread.
+
+## The list of C functions
+
+`crates/pyttle/api/api.txt` lists every imported function with its C and its Rattle signature.
+`tools/pyapi_gen.py rt` generates `crates/pyttle_ffi/src/api.rt` from it. `tools/pyapi_gen.py check`, which every build
+runs, compiles the C signatures against the headers of the limited API, compares them with the Rattle ones, and checks
+the constants. After a build, `tools/pyext.py abi` audits the symbols of the finished file.
+
+To use another function of the limited API, add a line to `api.txt` and run `python3 tools/pyapi_gen.py rt`. An
+extension with C code of its own lists that code's imports in an `abi.txt` beside it, as `examples/ufuncs/csrc` does.
+
+## One file for several Pythons
+
+Everything stays inside the limited API of CPython 3.11 (`Py_LIMITED_API 0x030B0000`), so one `.abi3.so` runs on 3.11,
+3.12 and 3.13. 3.11 is the oldest version whose limited API has the buffer protocol.
+
+The init function checks the interpreter before anything else. It refuses versions before 3.11 and the free-threaded
+build. The Rattle build also refuses 3.14 and later, whose stack checks have not been tested with a module that runs
+on a stack of its own; `PYTTLE_ALLOW_NEWER=1` overrides that. The rustc build does not refuse them, but they are
+untested too.
+
+## Classes
+
+Every instance has the same 48 bytes: the object header, a pointer to the boxed Rattle value, a borrow flag, the
+weak-reference list and the instance dict. A type check and one load reach the value.
+
+`pyclass!` fills a `ClassSpec`; `class::create_type` turns it into a heap type with `PyType_FromSpecWithBases`, when
+the class is first used. `__repr__`, `__str__`, `__hash__` and `__richcmp__` get native slots. The other special
+methods are registered as ordinary methods and then assigned to the finished type once more, which makes CPython fill
+the slots with its own wrappers, as for a class written in Python.
+
+## Two builds of one source
+
+The crates are written in Rattle's Rust dialect (`#![dialect(Rust)]`), limited to what rustc accepts as well.
+`tools/shadow.py` copies each `.rt` file to a `.rs` file line by line, with three markers for the few differences:
+
+| In the source | rustc build |
+|---|---|
+| `#![dialect(Rust)]` | removed |
+| `code // @rattle`, or lines between `// @rattle-begin` and `// @rattle-end` | removed |
+| `// @shadow: code` | becomes `code` |
+
+pyttle uses them for the allocator and for one constant. Line numbers stay the same.
+
+The Rattle build (`tools/rattle-build`) runs the compiler's steps for each crate in dependency order: `interface`,
+`bodies`, `object`. With `--release`, one `object -O3 --whole-program` replaces the objects of the single crates. An
+extension then needs three more steps, in `tools/pyext.py`:
+
+1. `rattle imports` lists the foreign functions that the objects call;
+2. `cc -shared` links that list and the C files into an *image*, a shared object with everything but the Rattle code;
+3. `rattle link --unproved --image` adds the Rattle code and writes the `.abi3.so`.
+
+The macros need more than the compiler's default limits for macro expansion, so `tools/rattle-build` passes higher ones.
+
+### Where they differ
+
+| Topic | Rattle build | rustc build |
+|---|---|---|
+| A panic | SIGILL, status 132 | SIGABRT, status 134 |
+| The stack | the module's own, 16 MiB with 4 MiB of it for C code; overflow is SIGTRAP, status 133 | the thread's C stack; overflow is SIGSEGV |
+| Calls from Python | 10 to 15 ns more per call, for the switch of stacks | |
+| `sin`, `exp`, `powf`, .. | Rattle's own functions; the last bit may differ from the C library's | the C library's |
+| Python 3.14 and later | refused at import | not refused, untested |
+| `size_of_val(slice)` | not accepted; write `len * size_of::<T>()` | |
+| `Box<str>` (`into_boxed_str`) | does not exist; use `String::leak` | |
+| overriding `Iterator::fold`, `Clone::clone_from`, `PartialEq::ne`, .. | not accepted: they are `final` in Rattle's library | |
+
+`tools/lint_rt.py` reports most constructs that only one of the two accepts, so that the quick build does not mislead
+you. Apart from the table, no difference in results was found: the same tests pass on both.
+
+In release builds, code that computes runs about as fast on both. In measurements on a shared machine,
+`pydemo.add(1, 2)` took about 75 ns on the Rattle build and 61 ns on the rustc build. Development builds of Rattle are
+up to twice as slow as optimized ones.
+
+## What is not proved
+
+Rattle can prove a program correct against its contracts, down to the machine code. None of that is used here. The
+crates contain no contracts, and the link step says `--unproved`. The compiler then checks types, borrows and `Send`,
+as rustc does, and the Rust dialect checks indexing and integer arithmetic at run time (a failed check is a panic).
+Beyond that Rattle makes no guarantees for unproved builds; its documentation warns that even safe code can corrupt
+memory in them.
+
+What takes the place of proofs:
+
+- each `unsafe` block states why it is sound (`tools/lint_rt.py` insists on the comment);
+- layouts, constants and signatures are compared with Python's headers when a module is built;
+- the pydemo suite covers every feature, including hostile arguments, reference counts, threads and interpreter
+  shutdown, on both backends;
+- [checked mode](guide/memory.md#checked-mode) verifies results, the GIL and reference counts at run time.

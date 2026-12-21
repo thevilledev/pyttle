@@ -1,0 +1,134 @@
+//! `__text_signature__`. CPython reads a builtin's signature from the start of its docstring,
+//! `name(params)\n--\n\n`, and shows the rest as `__doc__`; `inspect.signature` parses the parameter list as
+//! Python. The macros give every function and method such a docstring at registration: the parameters with their
+//! Python names, `$self` / `$type` for the bound first argument, `*args` / `**kwargs` for the
+//! collecting parameters, and defaults spelled in Python where the Rust expression has an obvious spelling
+//! (numbers, strings without escapes, `None`, `true`, `false`, `Some(x)`), else `...`.
+
+use super::{ArgKind, ArgSpec};
+use crate::names;
+
+/// Python's hard keywords: a parameter of that name (`r#in`) cannot be spelled in a signature, which
+/// `inspect.signature` would refuse as invalid.
+const PY_KEYWORDS: [&str; 35] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif",
+    "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or",
+    "pass", "raise", "return", "try", "while", "with", "yield",
+];
+
+/// Rust literal suffixes that Python does not write.
+const SUFFIXES: [&str; 14] = ["i128", "isize", "i16", "i32", "i64", "i8", "u128", "usize", "u16", "u32", "u64", "u8", "f32", "f64"];
+
+/// The docstring of function `name` with its signature in front. `receiver` is `$self` (a method), `$type` (a
+/// classmethod) or empty (a module function, whose `__self__` is None, a static method, a constructor). `specs` and `defaults` are
+/// index-aligned with entry 0 for the function itself; `doc` is NUL-terminated (or not) as the macros write it.
+/// The result is leaked text that ends in a NUL; it is `doc` unchanged when the parameters have no Python
+/// spelling (a required parameter after one with a default, before any `*args`, or a parameter named after a
+/// Python keyword).
+pub fn signed_doc(name: &'static str, receiver: &str, specs: &[ArgSpec], defaults: &[Option<&'static str>], doc: &'static str) -> &'static str {
+    let Some(parameters) = signature(receiver, specs, defaults) else {
+        return doc;
+    };
+    // `names::doc` drops the final newline of the joined doc comments, which must not be the end marker's.
+    let body = match names::without_nul(doc) {
+        "" => "\n",
+        body => body,
+    };
+    let text = format!("{}({})\n--\n\n{}\0", names::python_name(names::without_nul(name)), parameters, body);
+    String::leak(text)
+}
+
+/// The class docstring with the constructor's signature in front (`Point(x, y=0.0)`), for `#[new]`. A class
+/// without a docstring keeps none: a heap type's `__doc__` would otherwise be `""` instead of `None`.
+pub fn signed_class_doc(class_name: &'static str, specs: &[ArgSpec], defaults: &[Option<&'static str>], doc: &'static str) -> &'static str {
+    if names::without_nul(doc).is_empty() {
+        return doc;
+    }
+    signed_doc(names::short_name(class_name), "", specs, defaults, doc)
+}
+
+fn signature(receiver: &str, specs: &[ArgSpec], defaults: &[Option<&'static str>]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if !receiver.is_empty() {
+        parts.push(String::from(receiver));
+    }
+    let (mut star, mut defaulted) = (false, false);
+    let mut double_star: Option<String> = None;
+    for (index, spec) in specs.iter().enumerate().skip(1) {
+        if spec.token {
+            continue;
+        }
+        if PY_KEYWORDS.contains(&spec.name) {
+            return None;
+        }
+        match spec.kind {
+            ArgKind::VarArgs if !star => {
+                star = true;
+                parts.push(format!("*{}", spec.name));
+            }
+            ArgKind::VarKwargs if double_star.is_none() => double_star = Some(format!("**{}", spec.name)),
+            ArgKind::VarArgs | ArgKind::VarKwargs => return None,
+            ArgKind::Single => match defaults.get(index).copied().flatten() {
+                Some(default) => {
+                    defaulted = defaulted || !star;
+                    parts.push(format!("{}={}", spec.name, default_text(default)));
+                }
+                None if defaulted && !star => return None,
+                None => parts.push(String::from(spec.name)),
+            },
+        }
+    }
+    parts.extend(double_star);
+    Some(parts.join(", "))
+}
+
+/// The Python spelling of a default written in Rust (`stringify!` of the expression), or `...`.
+pub fn default_text(expression: &str) -> String {
+    let mut text = expression.trim();
+    while let Some(inner) = text.strip_prefix("Some(").and_then(|rest| rest.strip_suffix(")")) {
+        text = inner.trim();
+    }
+    match text {
+        "None" => return String::from("None"),
+        "true" => return String::from("True"),
+        "false" => return String::from("False"),
+        _ => {}
+    }
+    if let Some(number) = number_text(text) {
+        return number;
+    }
+    if let Some(inner) = text.strip_prefix("\"").and_then(|rest| rest.strip_suffix("\"")) {
+        // A control character (a line break written inside the literal) would end the signature line.
+        if !inner.contains('"') && !inner.contains('\\') && !inner.chars().any(char::is_control) {
+            return String::from(text);
+        }
+    }
+    String::from("...")
+}
+
+/// A decimal number literal without its Rust suffix and spaces (`stringify!` may write `- 1`), if it is one.
+fn number_text(text: &str) -> Option<String> {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut body = compact.as_str();
+    if let Some(stripped) = SUFFIXES.iter().find_map(|suffix| body.strip_suffix(suffix)) {
+        body = stripped.strip_suffix("_").unwrap_or(stripped);
+    }
+    let digits = body.strip_prefix("-").unwrap_or(body);
+    let starts_with_digit = digits.chars().next().map_or(false, |c| c.is_ascii_digit());
+    let allowed = digits.chars().all(|c| c.is_ascii_digit() || ".eE+-_".contains(c));
+    // Rust allows `_` where Python does not (`1_000_`, `1__0`); the value without them is the same.
+    let plain = body.replace("_", "");
+    if !starts_with_digit || !allowed || plain.parse::<f64>().is_err() {
+        return None;
+    }
+    // Python refuses leading zeros in an integer (`007`); Rust reads it as decimal.
+    let (sign, magnitude) = match plain.strip_prefix("-") {
+        Some(magnitude) => ("-", magnitude),
+        None => ("", plain.as_str()),
+    };
+    if magnitude.chars().all(|c| c.is_ascii_digit()) {
+        let trimmed = magnitude.trim_start_matches('0');
+        return Some(format!("{}{}", sign, if trimmed.is_empty() { "0" } else { trimmed }));
+    }
+    Some(plain)
+}

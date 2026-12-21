@@ -1,0 +1,51 @@
+//! Names and documentation strings that CPython keeps: `&'static str` values that end in `\0`, as
+//! `concat!(stringify!($name), "\0")` and `concat!($doc, "\0")` produce them, checked where they are registered.
+
+use crate::err::{Exc, PyErr, PyResult};
+use std::ffi::c_char;
+
+pub use pyttle_ffi::names::{c_text_equals, clean_doc, is_binary_dunder, is_dunder, is_slot_dunder, python_name, short_name, without_nul};
+
+/// The text as a C string. It must hold no NUL except one at its end; a text without any NUL (a name
+/// written by hand) is copied once, with the NUL added, into memory that is never freed.
+pub fn checked(text: &'static str) -> PyResult<*const c_char> {
+    let bytes = text.as_bytes();
+    match bytes.iter().position(|byte| *byte == 0) {
+        Some(at) if at == bytes.len().saturating_sub(1) => Ok(bytes.as_ptr() as *const c_char),
+        Some(_) => Err(PyErr::new(Exc::ValueError, format!("pyttle: NUL inside the name {:?}", text))),
+        None => leaked(bytes),
+    }
+}
+
+/// A docstring as a C string, cleaned as `clean_doc` says; null for an empty one. The cleaned copy is
+/// never freed (CPython keeps the pointer).
+pub fn doc(text: &'static str) -> PyResult<*const c_char> {
+    let bare = without_nul(text);
+    if bare.as_bytes().contains(&0) {
+        return Err(PyErr::new(Exc::ValueError, "pyttle: NUL inside a docstring"));
+    }
+    let cleaned = clean_doc(bare);
+    if cleaned.is_empty() {
+        return Ok(std::ptr::null());
+    }
+    if cleaned.len() == bare.len() && bare.len() < text.len() {
+        return Ok(text.as_ptr() as *const c_char); // nothing to clean and already NUL-terminated
+    }
+    leaked(cleaned.as_bytes())
+}
+
+/// A NUL-terminated copy of `text` that is never freed (for names CPython keeps).
+pub fn leaked_c_text(text: &str) -> PyResult<*const c_char> {
+    if text.as_bytes().contains(&0) {
+        return Err(PyErr::new(Exc::ValueError, format!("pyttle: NUL inside the name {:?}", text)));
+    }
+    leaked(text.as_bytes())
+}
+
+fn leaked(bytes: &[u8]) -> PyResult<*const c_char> {
+    let mut copy: Vec<u8> = Vec::new();
+    copy.try_reserve_exact(bytes.len().saturating_add(1))?;
+    copy.extend_from_slice(bytes);
+    copy.push(0);
+    Ok(copy.leak().as_ptr() as *const c_char)
+}

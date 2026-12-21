@@ -1,0 +1,149 @@
+//! The exporting side of the buffer protocol: what `pyttle::NativeArray` hands
+//! to a consumer. Plain data over `Py_buffer`: the owned items (`ArrayData`), the C-order layout computed once
+//! with checked arithmetic (`Layout`), and the filling of a view for a request (`fill_view`). The class itself,
+//! with its `Py_bf_getbuffer` / `Py_bf_releasebuffer` slots, is in `pyttle::buffer::export`.
+
+use crate::buffer::{Bool8, Element};
+use crate::{PyBUF_FORMAT, PyBUF_ND, PyBUF_STRIDES, PyObject, Py_buffer, Py_IncRef};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ptr::null_mut;
+
+/// The items of an exported array. They are never read or resized after construction: they only keep the
+/// memory alive whose address the views hand out.
+#[allow(dead_code)]
+pub enum ArrayData {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+    I64(Vec<i64>),
+    I32(Vec<i32>),
+    I16(Vec<i16>),
+    I8(Vec<i8>),
+    U64(Vec<u64>),
+    U32(Vec<u32>),
+    U16(Vec<u16>),
+    U8(Vec<u8>),
+    Bool(Vec<Bool8>),
+}
+
+/// An item type that a `NativeArray` can own and export, with the struct-module format numpy reads for it.
+pub trait Exportable: Element {
+    fn format() -> &'static CStr;
+    fn into_data(items: Vec<Self>) -> ArrayData;
+}
+
+macro_rules! exportable {
+    ($($ty:ty => $variant:ident, $format:literal;)*) => {$(
+        impl Exportable for $ty {
+            fn format() -> &'static CStr {
+                $format
+            }
+
+            fn into_data(items: Vec<$ty>) -> ArrayData {
+                ArrayData::$variant(items)
+            }
+        }
+    )*};
+}
+
+exportable! {
+    f64 => F64, c"d";
+    f32 => F32, c"f";
+    i64 => I64, c"l";
+    i32 => I32, c"i";
+    i16 => I16, c"h";
+    i8 => I8, c"b";
+    u64 => U64, c"L";
+    u32 => U32, c"I";
+    u16 => U16, c"H";
+    u8 => U8, c"B";
+    Bool8 => Bool, c"?";
+}
+
+/// Shape, C-order strides and sizes of an array, in the types `Py_buffer` takes.
+pub struct Layout {
+    pub shape: Vec<isize>,
+    pub strides: Vec<isize>,
+    /// Bytes of the whole array.
+    pub len: isize,
+    pub itemsize: isize,
+}
+
+impl Layout {
+    /// The layout of `count` items of `itemsize` bytes as an array of `shape` (empty: a 0-d array of one item).
+    /// Refuses more than 64 axes, a shape whose product is not `count` and sizes beyond `isize`.
+    pub fn new(count: usize, itemsize: usize, shape: &[usize]) -> Result<Layout, &'static str> {
+        // PyBUF_MAX_NDIM: memoryview refuses more, and numpy silently wraps such an exporter in an object scalar.
+        if shape.len() > 64 {
+            return Err("array has more than 64 dimensions");
+        }
+        let mut total: usize = 1;
+        for extent in shape {
+            total = total.checked_mul(*extent).ok_or("array shape is too large")?;
+        }
+        if total != count {
+            return Err("array shape does not match the number of items");
+        }
+        let too_large = "array is too large";
+        let len = isize::try_from(count.checked_mul(itemsize).ok_or(too_large)?).map_err(|_| too_large)?;
+        let item = isize::try_from(itemsize).map_err(|_| too_large)?;
+        let mut extents: Vec<isize> = Vec::new();
+        let mut strides: Vec<isize> = Vec::new();
+        extents.try_reserve_exact(shape.len()).map_err(|_| too_large)?;
+        strides.try_reserve_exact(shape.len()).map_err(|_| too_large)?;
+        for extent in shape {
+            extents.push(isize::try_from(*extent).map_err(|_| too_large)?);
+            strides.push(0);
+        }
+        // Strides from the last axis: each is the byte size of one step along its axis (at most `len`, which fits).
+        let mut step = item;
+        for (stride, extent) in strides.iter_mut().zip(extents.iter()).rev() {
+            *stride = step;
+            step = step.saturating_mul((*extent).max(1));
+        }
+        Ok(Layout { shape: extents, strides, len, itemsize: item })
+    }
+
+    /// True when the array is also Fortran-contiguous: at most one axis longer than 1, or no items.
+    pub fn is_fortran_contiguous(&self) -> bool {
+        self.len == 0 || self.shape.iter().filter(|extent| **extent > 1).count() <= 1
+    }
+}
+
+/// Fills `view` for a request with `flags`: format only when `PyBUF_FORMAT` is asked for (else null, which
+/// means bytes), shape when `PyBUF_ND`, strides when `PyBUF_STRIDES`; `obj` takes a new reference to `owner`.
+/// Refuses a Fortran-order request that the C-order data does not satisfy.
+///
+/// # Safety
+/// `view` points to a writable `Py_buffer`; `owner` is the live exporter that keeps `buf`, `layout` and the
+/// format alive; the GIL is held.
+pub unsafe fn fill_view(
+    view: *mut Py_buffer,
+    owner: *mut PyObject,
+    buf: *mut c_void,
+    layout: &Layout,
+    format: &'static CStr,
+    flags: c_int,
+) -> Result<(), &'static str> {
+    const F_ORDER: c_int = 0x0040; // the bit that PyBUF_F_CONTIGUOUS adds to PyBUF_STRIDES
+    if flags & F_ORDER != 0 && !layout.is_fortran_contiguous() {
+        return Err("array is not Fortran contiguous");
+    }
+    let ndim = c_int::try_from(layout.shape.len()).map_err(|_| "array has too many dimensions")?;
+    let wants = |bits: c_int| flags & bits == bits;
+    // SAFETY: the caller's contract; the pointers stored live as long as `owner`, which the view keeps alive.
+    unsafe {
+        (*view).buf = buf;
+        (*view).len = layout.len;
+        (*view).itemsize = layout.itemsize;
+        (*view).readonly = 0;
+        (*view).ndim = ndim;
+        (*view).format = if wants(PyBUF_FORMAT) { format.as_ptr() as *mut c_char } else { null_mut() };
+        (*view).shape = if wants(PyBUF_ND) { layout.shape.as_ptr() as *mut isize } else { null_mut() };
+        (*view).strides = if wants(PyBUF_STRIDES) { layout.strides.as_ptr() as *mut isize } else { null_mut() };
+        (*view).suboffsets = null_mut();
+        (*view).internal = null_mut();
+        Py_IncRef(owner);
+        (*view).obj = owner;
+    }
+    Ok(())
+}

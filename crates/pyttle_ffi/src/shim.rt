@@ -1,0 +1,98 @@
+//! The functions of `crates/pyttle/csrc/pyshim.c`: everything that needs a data symbol, a C macro, a struct layout that
+//! only the headers know, or a genuine C function address.
+
+use super::{
+    PyCFunctionFast, PyCFunctionFastKw, PyCFunctionO, PyObject, PyThreadState, PyTypeObject, Py_buffer, destructor,
+    getbufferproc, getter, hashfunc, newfunc, releasebufferproc, richcmpfunc, setter, unaryfunc,
+};
+use std::ffi::{c_char, c_int, c_ulong, c_void};
+
+// Arguments of `pytl_const`.
+pub const PYTL_NONE: c_int = 0;
+pub const PYTL_TRUE: c_int = 1;
+pub const PYTL_FALSE: c_int = 2;
+pub const PYTL_NOT_IMPLEMENTED: c_int = 3;
+pub const PYTL_ELLIPSIS: c_int = 4;
+
+// Arguments of `pytl_type`.
+pub const PYTL_TYPE_OBJECT: c_int = 0;
+pub const PYTL_TYPE_TYPE: c_int = 1;
+pub const PYTL_TYPE_INT: c_int = 2;
+pub const PYTL_TYPE_FLOAT: c_int = 3;
+pub const PYTL_TYPE_BOOL: c_int = 4;
+pub const PYTL_TYPE_STR: c_int = 5;
+pub const PYTL_TYPE_BYTES: c_int = 6;
+pub const PYTL_TYPE_BYTEARRAY: c_int = 7;
+pub const PYTL_TYPE_TUPLE: c_int = 8;
+pub const PYTL_TYPE_LIST: c_int = 9;
+pub const PYTL_TYPE_DICT: c_int = 10;
+pub const PYTL_TYPE_SLICE: c_int = 11;
+pub const PYTL_TYPE_MEMORYVIEW: c_int = 12;
+pub const PYTL_TYPE_SET: c_int = 13;
+pub const PYTL_TYPE_FROZENSET: c_int = 14;
+pub const PYTL_TYPE_COMPLEX: c_int = 15;
+pub const PYTL_TYPE_RANGE: c_int = 16;
+
+// Arguments of `pytl_gc_slot`.
+pub const PYTL_GC_TRAVERSE: c_int = 0;
+pub const PYTL_GC_CLEAR: c_int = 1;
+
+// Arguments of `pytl_abi`.
+pub const PYTL_ABI_RUNNING: c_int = 0;
+pub const PYTL_ABI_HEADERS: c_int = 1;
+pub const PYTL_ABI_OBJECT_SIZE: c_int = 2;
+
+unsafe extern "C" {
+    /// `Py_None`, `Py_True`, `Py_False`, `Py_NotImplemented`, `Py_Ellipsis`. Borrowed; null if out of range.
+    pub fn pytl_const(which: c_int) -> *mut PyObject;
+    /// `PyExc_*` by `Exc::index()`. Borrowed; null if out of range.
+    pub fn pytl_exc(which: c_int) -> *mut PyObject;
+    /// `Py*_Type` by `PYTL_TYPE_*`. Borrowed; null if out of range.
+    pub fn pytl_type(which: c_int) -> *mut PyTypeObject;
+    /// A module from a `PyModuleDef` that the shim allocates and keeps. `name` and `doc` must live forever.
+    pub fn pytl_module_create(name: *const c_char, doc: *const c_char) -> *mut PyObject;
+    /// `tp_alloc` of `ty`: a zeroed instance (so `payload` is null), or null with an error set.
+    pub fn pytl_instance_alloc(ty: *mut PyTypeObject) -> *mut PyObject;
+    /// `tp_free` of the object's type, then the instance's reference to that type.
+    pub fn pytl_instance_free(obj: *mut PyObject);
+    pub safe fn pytl_is_finalizing() -> c_int;
+    /// Releases the GIL. `*own_exit` becomes 1 when this thread is the one that finalizes the interpreter.
+    pub fn pytl_save_thread(own_exit: *mut c_int) -> *mut PyThreadState;
+    /// Takes the GIL back; parks a thread that the finalizing interpreter would otherwise end.
+    pub fn pytl_restore_thread(state: *mut PyThreadState, own_exit: c_int);
+    /// The shim's `tp_traverse` (`PYTL_GC_TRAVERSE`: visits the instance dict and the type) or `tp_clear`
+    /// (`PYTL_GC_CLEAR`: drops the dict) as a slot value; null if out of range.
+    pub safe fn pytl_gc_slot(which: c_int) -> *mut c_void;
+    /// `PyGILState_Check`, or 1 where the interpreter does not export it.
+    pub safe fn pytl_gil_check() -> c_int;
+    /// `PYTL_ABI_RUNNING`: `Py_Version`; `PYTL_ABI_HEADERS`: `PY_VERSION_HEX`; `PYTL_ABI_OBJECT_SIZE`.
+    pub safe fn pytl_abi(which: c_int) -> c_ulong;
+    /// 1 if the environment variable is set, not empty and not `"0"`.
+    pub fn pytl_env_flag(name: *const c_char) -> c_int;
+
+    // One identity function, imported once per signature: the result is the C-callable address.
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_fastkw(function: PyCFunctionFastKw) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_o(function: PyCFunctionO) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_fast(function: PyCFunctionFast) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_unary(function: unaryfunc) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_hash(function: hashfunc) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_richcmp(function: richcmpfunc) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_new(function: newfunc) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_destructor(function: destructor) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_getter(function: getter) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_setter(function: setter) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_getbuffer(function: getbufferproc) -> *mut c_void;
+    #[link_name = "pytl_fn"]
+    pub safe fn fn_releasebuffer(function: releasebufferproc) -> *mut c_void;
+}

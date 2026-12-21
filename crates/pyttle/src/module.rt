@@ -1,0 +1,95 @@
+//! Module definition: the body of every `PyInit_*`, and builtin functions made from raw C-callable pointers.
+
+use crate::checked;
+use crate::err::{Exc, PyErr, PyResult};
+use crate::ffi;
+use crate::names;
+use crate::object::PyObject;
+use crate::python::{BORROWED_STACK, Python};
+use crate::types::PyModule;
+use std::ffi::{c_int, c_void};
+use std::ptr::null_mut;
+
+/// First interpreter version supported (3.11: buffer protocol and `Py_bf_*` slots in the limited API).
+const OLDEST: u64 = 0x030B_0000;
+/// First version whose C-stack checks are not yet known to accept a borrowed Rattle stack.
+const NEWEST_UNTESTED: u64 = 0x030E_0000;
+
+/// The body of `PyInit_<name>`: checks the interpreter, reads `PYTTLE_CHECKED`, creates the module (its
+/// `PyModuleDef` lives in C memory) and lets `fill` populate it. On error the exception is set and NULL
+/// returned, which CPython reports as the import's failure. `name` and `doc` end with a NUL.
+pub fn init(name: &'static str, doc: &'static str, fill: fn(Python, &PyModule) -> PyResult<()>) -> *mut ffi::PyObject {
+    // SAFETY: CPython holds the GIL while it runs a module's init function.
+    let py = unsafe { Python::assume_gil_acquired() };
+    match create(py, name, doc, fill) {
+        Ok(module) => module.into_ptr(),
+        Err(error) => {
+            error.restore(py);
+            null_mut()
+        }
+    }
+}
+
+fn create(py: Python, name: &'static str, doc: &'static str, fill: fn(Python, &PyModule) -> PyResult<()>) -> PyResult<PyObject> {
+    check_interpreter(py)?;
+    // SAFETY: a NUL-terminated literal.
+    checked::set(unsafe { ffi::pytl_env_flag(c"PYTTLE_CHECKED".as_ptr()) } != 0);
+    let c_name = names::checked(name)?;
+    let c_doc = names::doc(doc)?;
+    // SAFETY: the name and doc live forever (static or leaked text).
+    let module = unsafe { PyObject::from_owned_ptr_or_err(py, ffi::pytl_module_create(c_name, c_doc))? };
+    // SAFETY: the shim made a module.
+    let module = unsafe { PyModule::from_object_unchecked(module) };
+    fill(py, &module)?;
+    Ok(module.into_object())
+}
+
+/// The import-time checks: CPython 3.11 or later, not free-threaded, and not newer than what is known to
+/// accept a borrowed stack. They call functions only, so they are safe before anything is known about the
+/// object layout of the running interpreter.
+fn check_interpreter(py: Python) -> PyResult<()> {
+    let running = u64::from(ffi::pytl_abi(ffi::PYTL_ABI_RUNNING));
+    if running < OLDEST {
+        return Err(PyErr::new(Exc::ImportError, "pyttle needs CPython 3.11 or later"));
+    }
+    let abiflags = py.import(c"sys")?.getattr(c"abiflags")?.extract::<String>()?;
+    if abiflags.contains('t') {
+        return Err(PyErr::new(Exc::ImportError, "pyttle does not support the free-threaded build"));
+    }
+    // SAFETY: a NUL-terminated literal.
+    let allow_newer = unsafe { ffi::pytl_env_flag(c"PYTTLE_ALLOW_NEWER".as_ptr()) } != 0;
+    if BORROWED_STACK && running >= NEWEST_UNTESTED && !allow_newer {
+        return Err(PyErr::new(
+            Exc::ImportError,
+            "pyttle: CPython 3.14 and later are not yet supported by the Rattle build (PYTTLE_ALLOW_NEWER=1 overrides)",
+        ));
+    }
+    Ok(())
+}
+
+/// A builtin function object from a C-callable pointer (`ffi::fn_o`, `ffi::fn_fast`, `ffi::fn_fastkw`), its
+/// `METH_*` flags, and an optional `slf` that every call receives as its first parameter. `name` and `doc`
+/// are kept by CPython (static, NUL-terminated or copied once); one `PyMethodDef` is leaked per call.
+pub fn raw_function(
+    py: Python,
+    name: &'static str,
+    doc: &'static str,
+    flags: c_int,
+    function: *mut c_void,
+    slf: Option<&PyObject>,
+    module_name: Option<&PyObject>,
+) -> PyResult<PyObject> {
+    if function.is_null() {
+        return Err(PyErr::new(Exc::SystemError, "pyttle: raw_function got a null function"));
+    }
+    let def = Box::leak(Box::new(ffi::PyMethodDef {
+        ml_name: names::checked(name)?,
+        ml_meth: function,
+        ml_flags: flags,
+        ml_doc: names::doc(doc)?,
+    }));
+    let slf = slf.map_or(null_mut(), |object| object.as_ptr());
+    let module_name = module_name.map_or(null_mut(), |object| object.as_ptr());
+    // SAFETY: a leaked definition that lives forever, and live (or null) objects that the call increfs.
+    unsafe { PyObject::from_owned_ptr_or_err(py, ffi::PyCFunction_NewEx(def as *mut ffi::PyMethodDef, slf, module_name)) }
+}

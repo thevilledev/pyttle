@@ -1,0 +1,121 @@
+//! `str` and `bytes`. `&str` borrows the UTF-8 buffer that CPython caches in the `str` object (alive as long
+//! as the object); a lone surrogate is the `UnicodeEncodeError` CPython raises. `&[u8]` borrows a `bytes`
+//! object's contents; `Vec<u8>` copies a `bytes` or a `bytearray`, and goes back as `bytes` (it is not a list).
+
+use crate::conv::{FromPyObject, IntoPyObject, PyReturn};
+use crate::err::{PyErr, PyResult};
+use crate::ffi;
+use crate::object::PyObject;
+use crate::python::Python;
+use std::ffi::c_char;
+use std::ptr::null_mut;
+
+crate::impl_py_return!(&str, String, &[u8]);
+crate::impl_list_item!(&str, String, &[u8], Vec<u8>);
+crate::__pyt_seq_item!(String, Vec<u8>);
+
+/// The length as `Py_ssize_t`.
+fn ssize(length: usize) -> PyResult<isize> {
+    isize::try_from(length).map_err(|_| PyErr::overflow_error("size does not fit in Py_ssize_t"))
+}
+
+/// `size` bytes at `start`, which CPython gave for an object that outlives `'a`.
+///
+/// # Safety
+/// `start` points to `size` readable bytes that live for `'a` (or `size` is zero).
+unsafe fn bytes_at<'a>(start: *const c_char, size: isize) -> PyResult<&'a [u8]> {
+    let size = usize::try_from(size).map_err(|_| PyErr::system_error("pyttle: negative size"))?;
+    if start.is_null() || size == 0 {
+        return Ok(&[]);
+    }
+    // SAFETY: the caller's contract.
+    Ok(unsafe { std::slice::from_raw_parts(start as *const u8, size) })
+}
+
+impl IntoPyObject for &str {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        // SAFETY: the pointer and size describe valid UTF-8, which CPython copies.
+        unsafe { PyObject::from_owned_ptr_or_err(py, ffi::PyUnicode_FromStringAndSize(self.as_ptr() as *const c_char, ssize(self.len())?)) }
+    }
+}
+
+impl IntoPyObject for String {
+    // lint: bounded-recursion(calls the impl for &str)
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        self.as_str().into_pyobject(py)
+    }
+}
+
+impl<'a> FromPyObject<'a> for &'a str {
+    fn extract(object: &'a PyObject) -> PyResult<&'a str> {
+        if !object.has_type_flag(ffi::Py_TPFLAGS_UNICODE_SUBCLASS) {
+            return Err(object.wrong_type("str"));
+        }
+        let mut size: isize = 0;
+        // SAFETY: a str; the UTF-8 buffer is cached in the object and lives as long as it.
+        let start = unsafe { ffi::PyUnicode_AsUTF8AndSize(object.as_ptr(), &raw mut size) };
+        if start.is_null() {
+            return Err(PyErr::fetch(object.py()));
+        }
+        // SAFETY: see above.
+        Ok(std::str::from_utf8(unsafe { bytes_at(start, size)? })?)
+    }
+}
+
+impl<'a> FromPyObject<'a> for String {
+    fn extract(object: &'a PyObject) -> PyResult<String> {
+        Ok(String::from(<&str as FromPyObject>::extract(object)?))
+    }
+}
+
+impl IntoPyObject for &[u8] {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        Ok(crate::types::PyBytes::new(py, self)?.into_object())
+    }
+}
+
+impl IntoPyObject for Vec<u8> {
+    // lint: bounded-recursion(calls the impl for &[u8])
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        self.as_slice().into_pyobject(py)
+    }
+}
+
+impl PyReturn for Vec<u8> {
+    fn into_py_result(self, py: Python) -> PyResult<PyObject> {
+        self.into_pyobject(py)
+    }
+}
+
+impl<'a> FromPyObject<'a> for &'a [u8] {
+    /// `bytes` only: a `bytearray` can be resized while the slice is alive.
+    fn extract(object: &'a PyObject) -> PyResult<&'a [u8]> {
+        if !object.has_type_flag(ffi::Py_TPFLAGS_BYTES_SUBCLASS) {
+            return Err(object.wrong_type("bytes"));
+        }
+        let (mut start, mut size): (*mut c_char, isize) = (null_mut(), 0);
+        // SAFETY: a bytes object and out-pointers to locals.
+        if unsafe { ffi::PyBytes_AsStringAndSize(object.as_ptr(), &raw mut start, &raw mut size) } < 0 {
+            return Err(PyErr::fetch(object.py()));
+        }
+        // SAFETY: a bytes object never changes, so its contents live as long as it.
+        unsafe { bytes_at(start, size) }
+    }
+}
+
+impl<'a> FromPyObject<'a> for Vec<u8> {
+    fn extract(object: &'a PyObject) -> PyResult<Vec<u8>> {
+        let borrowed: &[u8] = if object.has_type_flag(ffi::Py_TPFLAGS_BYTES_SUBCLASS) {
+            <&[u8] as FromPyObject>::extract(object)?
+        } else if object.is_builtin(ffi::PYTL_TYPE_BYTEARRAY) {
+            // SAFETY: a bytearray; its buffer is read at once, before any Python code can resize it.
+            unsafe { bytes_at(ffi::PyByteArray_AsString(object.as_ptr()), ffi::PyByteArray_Size(object.as_ptr()))? }
+        } else {
+            return Err(object.wrong_type("bytes or bytearray"));
+        };
+        let mut copy: Vec<u8> = Vec::new();
+        copy.try_reserve_exact(borrowed.len())?;
+        copy.extend_from_slice(borrowed);
+        Ok(copy)
+    }
+}

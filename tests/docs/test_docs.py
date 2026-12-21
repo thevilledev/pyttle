@@ -1,0 +1,142 @@
+"""The code of the documentation compiles and behaves as written, on both backends.
+
+Markers (HTML comments, invisible on the page) say what a fenced block is:
+
+- `<!-- module: NAME -->`: Rattle code. The blocks of one name on a page, joined, are the crate root of extension NAME.
+  The six lines that every root starts with (HEADER) are added unless the page shows them.
+- `<!-- session: NAME -->`: a Python session, run as a doctest against that extension. The sessions of one page
+  share their names, top to bottom.
+- in docs/getting-started.md, which is followed step by step in an empty folder beside the repository:
+  `<!-- file: PATH -->` writes a file, `<!-- run -->` runs shell commands, `<!-- run: rattle -->` runs them if there is
+  a Rattle compiler ($RATTLE and $RATTLE_STD).
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+PAGES = sorted([ROOT / "README.md", *(ROOT / "docs" / "guide").glob("*.md")])
+TUTORIAL = ROOT / "docs" / "getting-started.md"
+WORK = ROOT / "build" / "tmp" / "docs"
+BLOCK = re.compile(r"^<!-- (module|session|file|run)(?:: (\S+))? -->\n```[\w-]*\n(.*?)^```$", re.S | re.M)
+HEADER = """\
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+"""
+DOCTEST = """\
+import doctest, sys
+name, text = sys.argv[1], open(sys.argv[2]).read()
+runner = doctest.DocTestRunner(optionflags=doctest.ELLIPSIS)
+runner.run(doctest.DocTestParser().get_doctest(text, {}, name, name, 0))
+sys.exit(1 if runner.failures or not runner.tries else 0)
+"""
+
+
+def blocks(page):
+    return [(kind, name, text) for kind, name, text in BLOCK.findall(page.read_text())]
+
+
+def modules(page):
+    """name -> (crate root, session) of the extensions a page shows."""
+    found = {}
+    for kind, name, text in blocks(page):
+        if kind in ("module", "session"):
+            code, session = found.get(name, ("", ""))
+            found[name] = (code + text + "\n", session) if kind == "module" else (code, session + text + "\n")
+    return {name: (code if code.startswith("#![dialect") else HEADER + code, session) for name, (code, session) in found.items()}
+
+
+MODULES = {name: (page, *parts) for page in PAGES for name, parts in modules(page).items()}
+
+
+def have_compiler():
+    return bool(os.environ.get("RATTLE") and os.environ.get("RATTLE_STD"))
+
+
+def environment(**extra):
+    drop = ("PYTHONPATH", "PYEXT_OUT", "RATTLE_OUT", "SHADOW_TARGET_DIR", "PYEXT_BACKEND", "PYEXT_NAME", "PYTTLE_CHECKED")
+    return dict({key: value for key, value in os.environ.items() if key not in drop}, **extra)
+
+
+def write_if_changed(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file() or path.read_text() != text:
+        path.write_text(text)
+
+
+def run_session(name, text, folder, script):
+    script.write_text(text)
+    result = subprocess.run([sys.executable, "-c", DOCTEST, name, script], env=environment(PYTHONPATH=str(folder)),
+                            capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-3000:]
+
+
+@pytest.fixture(scope="session")
+def workspace():
+    entries = [f'[crates.{name}]\npath = "{name}"\ndeps = ["pyttle"]\nkind = "pyext"\n' for name in MODULES]
+    write_if_changed(WORK / "rattle.toml", f'include = ["{ROOT}/rattle.toml"]\n\n' + "\n".join(entries))
+    for name, (_, code, _) in MODULES.items():
+        write_if_changed(WORK / name / "src" / "lib.rt", code)
+    return WORK
+
+
+def test_no_marker_is_overlooked():
+    for page in [*PAGES, TUTORIAL]:
+        marked = re.findall(r"<!-- (?:module|session|file|run)\b", page.read_text())
+        assert len(marked) == len(blocks(page)), f"{page}: a marker is not followed by a fenced block at the start of a line"
+
+
+def test_every_guide_page_has_tested_code():
+    assert {page for page, _, _ in MODULES.values()} == {page for page in PAGES if page.name != "README.md" or page.parent == ROOT}
+    assert all(code.strip() and session.strip() for _, code, session in MODULES.values())
+
+
+@pytest.mark.parametrize("backend", ["shadow", "rattle"])
+@pytest.mark.parametrize("name", MODULES)
+def test_the_pages_code(workspace, name, backend):
+    if backend == "rattle" and not have_compiler():
+        pytest.skip("no Rattle compiler ($RATTLE, $RATTLE_STD)")
+    page, _, session = MODULES[name]
+    result = subprocess.run([sys.executable, ROOT / "tools" / "pyext.py", "build", name, "--backend", backend],
+                            cwd=workspace, env=environment(), capture_output=True, text=True, timeout=1800)
+    assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-6000:]
+    run_session(f"{page.name}:{name}", session, workspace / "build" / "py" / backend, workspace / f"{name}-{backend}.txt")
+
+
+def test_the_tutorial_step_by_step():
+    """Follows docs/getting-started.md from an empty folder: `my-project`, beside a link `pyttle` to this repository."""
+    work = ROOT / "build" / "tmp" / "tutorial"
+    project = work / "my-project"
+    for child in project.iterdir() if project.is_dir() else []:
+        if child.name != "build":  # kept, so that cargo stays incremental
+            shutil.rmtree(child) if child.is_dir() else child.unlink()
+    shutil.rmtree(project / "build" / "py", ignore_errors=True)
+    (project / "build").mkdir(parents=True, exist_ok=True)
+    if not (work / "pyttle").is_symlink():
+        (work / "pyttle").symlink_to(ROOT)
+    # `python3` of the page is the interpreter that runs this test
+    write_if_changed(work / "bin" / "python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+    (work / "bin" / "python3").chmod(0o755)
+    env = environment(PATH=f"{work / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    ran = 0
+    for kind, name, text in blocks(TUTORIAL):
+        if kind == "file":
+            write_if_changed(project / name, text)
+        elif kind == "run" and (name != "rattle" or have_compiler()):
+            result = subprocess.run(["sh", "-eu", "-c", text], cwd=project, env=env, capture_output=True, text=True, timeout=1800)
+            assert result.returncode == 0, text + result.stdout[-3000:] + result.stderr[-3000:]
+            ran += 1
+        elif kind == "session":
+            run_session(f"getting-started.md:{name}", text, project / "build" / "py" / "shadow", work / "session.txt")
+            ran += 1
+    assert ran >= 5

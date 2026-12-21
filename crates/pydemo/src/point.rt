@@ -1,0 +1,396 @@
+//! Classes (test_class.py, test_subclass.py): `Point` (a small value class), `Tag` (a second subclassable
+//! class with the sequence and number protocols), `Countdown` (an iterator), `Sealed` (no `#[new]`), and two
+//! classes built by hand from `ClassSpec`, without the macros.
+
+use pyttle::{
+    ClassSpec, CompareOp, Exc, IntoPyObject, PyClass, PyErr, PyModule, PyObject, PyResult, Python, TypeCell, ffi,
+    pyclass, pyfunctions,
+};
+use std::cell::Cell;
+use std::ffi::c_void;
+
+pub struct Point {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+}
+
+pyclass! {
+    mod point_py;
+
+    /// A point in the plane.
+    class Point("pydemo.Point", subclass, weakref) {
+        #[new]
+        fn new(x: f64, y: f64 = 0.0) -> PyResult<Point> {
+            if x.is_nan() || y.is_nan() {
+                return Err(PyErr::new(Exc::ValueError, "NaN coordinate"));
+            }
+            Ok(Point { x, y })
+        }
+
+        /// The first coordinate.
+        #[getter]
+        fn x(&self) -> f64 {
+            self.x
+        }
+
+        #[getter]
+        fn y(&self) -> f64 {
+            self.y
+        }
+
+        /// The distance to another point.
+        fn distance(&self, other: &Point) -> f64 {
+            // sqrt is exact IEEE arithmetic on both builds; `hypot` is the build's own libm
+            let (dx, dy) = (self.x - other.x, self.y - other.y);
+            (dx * dx + dy * dy).sqrt()
+        }
+
+        fn moved(&self, dx: f64 = 0.0, dy: f64 = 0.0) -> Point {
+            Point { x: self.x + dx, y: self.y + dy }
+        }
+
+        #[staticmethod]
+        fn origin() -> Point {
+            Point { x: 0.0, y: 0.0 }
+        }
+
+        fn __repr__(&self) -> String {
+            format!("Point({:?}, {:?})", self.x, self.y)
+        }
+
+        fn __hash__(&self) -> PyResult<isize> {
+            Ok((self.x.to_bits() ^ self.y.to_bits().rotate_left(17)) as isize)
+        }
+
+        // Only equality: the ordering operators answer NotImplemented, so Python raises its own TypeError.
+        fn __richcmp__(&self, other: &Point, op: CompareOp) -> PyResult<PyObject> {
+            // SAFETY: CPython holds the GIL while it calls tp_richcompare.
+            let py = unsafe { Python::assume_gil_acquired() };
+            match op {
+                CompareOp::Eq => (self.x == other.x && self.y == other.y).into_pyobject(py),
+                CompareOp::Ne => (self.x != other.x || self.y != other.y).into_pyobject(py),
+                _ => Ok(py.not_implemented()),
+            }
+        }
+
+        fn __len__(&self) -> usize {
+            2
+        }
+
+        fn __add__(&self, other: &Point) -> Point {
+            Point { x: self.x + other.x, y: self.y + other.y }
+        }
+
+        fn __radd__(&self, other: f64) -> Point {
+            Point { x: self.x + other, y: self.y + other }
+        }
+
+        fn __bool__(&self) -> bool {
+            self.x != 0.0 || self.y != 0.0
+        }
+    }
+}
+
+pub struct Tag {
+    name: String,
+    value: i64,
+}
+
+pyclass! {
+    mod tag_py;
+
+    /// A named integer that also acts as the sequence 0, 1, .., value - 1.
+    class Tag("pydemo.Tag", subclass) {
+        #[new]
+        fn new(name: String, value: i64 = 0) -> PyResult<Tag> {
+            Ok(Tag { name, value })
+        }
+
+        #[getter]
+        fn name(&self) -> String {
+            self.name.clone()
+        }
+
+        #[getter]
+        fn value(&self) -> i64 {
+            self.value
+        }
+
+        fn __repr__(&self) -> String {
+            format!("Tag({:?}, {})", self.name, self.value)
+        }
+
+        fn __str__(&self) -> String {
+            self.name.clone()
+        }
+
+        fn __hash__(&self) -> PyResult<isize> {
+            Ok(self.value as isize)
+        }
+
+        fn __richcmp__(&self, other: &Tag, op: CompareOp) -> PyResult<bool> {
+            Ok(op.matches(self.value.cmp(&other.value)))
+        }
+
+        fn __len__(&self) -> usize {
+            usize::try_from(self.value).unwrap_or(0)
+        }
+
+        fn __getitem__(&self, index: i64) -> PyResult<i64> {
+            let at = if index < 0 { index.wrapping_add(self.value) } else { index };
+            if at < 0 || at >= self.value {
+                return Err(PyErr::index_error("Tag index out of range"));
+            }
+            Ok(at)
+        }
+
+        fn __contains__(&self, item: i64) -> bool {
+            item >= 0 && item < self.value
+        }
+
+        fn __iter__(&self) -> Countdown {
+            Countdown { left: Cell::new(self.value) }
+        }
+
+        fn __call__(&self, times: i64 = 1) -> i64 {
+            self.value.wrapping_mul(times)
+        }
+
+        fn __float__(&self) -> f64 {
+            self.value as f64
+        }
+
+        fn __index__(&self) -> i64 {
+            self.value
+        }
+
+        fn __int__(&self) -> i64 {
+            self.value
+        }
+
+        fn __bool__(&self) -> bool {
+            self.value != 0
+        }
+
+        fn __add__(&self, other: &Tag) -> Tag {
+            Tag { name: format!("{}+{}", self.name, other.name), value: self.value.wrapping_add(other.value) }
+        }
+
+        fn __reduce__(&self, py: Python) -> PyResult<PyObject> {
+            let class = Tag::type_object(py)?;
+            // SAFETY: the class's type object, which lives forever.
+            let class = unsafe { PyObject::from_borrowed_ptr(class as *mut ffi::PyObject) };
+            (class, (self.name.clone(), self.value)).into_pyobject(py)
+        }
+    }
+}
+
+pub struct Countdown {
+    left: Cell<i64>,
+}
+
+pyclass! {
+    mod countdown_py;
+
+    /// Counts down to 1.
+    class Countdown("pydemo.Countdown") {
+        #[new]
+        fn new(start: i64) -> PyResult<Countdown> {
+            Ok(Countdown { left: Cell::new(start) })
+        }
+
+        fn __iter__(&self) -> Countdown {
+            Countdown { left: Cell::new(self.left.get()) }
+        }
+
+        fn __next__(&self) -> PyResult<i64> {
+            let left = self.left.get();
+            if left <= 0 {
+                return Err(PyErr::new(Exc::StopIteration, ""));
+            }
+            self.left.set(left - 1);
+            Ok(left)
+        }
+    }
+}
+
+pub struct Sealed {
+    value: i64,
+}
+
+pyclass! {
+    mod sealed_py;
+
+    /// Made only by native factories.
+    class Sealed("pydemo.Sealed", subclass) {
+        #[getter]
+        fn value(&self) -> i64 {
+            self.value
+        }
+    }
+}
+
+/// A zero-size base class built by hand: subclassable, immutable (CPython 3.14 refuses an immutable type with a
+/// mutable base), no constructor.
+pub struct BaseMarker;
+
+static BASE_MARKER: TypeCell = TypeCell::new();
+
+extern "C" fn base_marker_dealloc(object: *mut ffi::PyObject) {
+    // SAFETY: CPython calls tp_dealloc once, for an instance with no reference left.
+    unsafe { pyttle::class::dealloc::<BaseMarker>(object) }
+}
+
+impl PyClass for BaseMarker {
+    fn type_cell() -> &'static TypeCell {
+        &BASE_MARKER
+    }
+
+    fn class_spec() -> ClassSpec {
+        let mut spec = ClassSpec::new("pydemo.BaseMarker\0", "A base class built by hand.\0", base_marker_dealloc);
+        spec.subclass = true;
+        spec.immutable = true;
+        spec
+    }
+}
+
+/// An immutable class built by hand: a read-only member, an extra slot, a base type, a getter.
+pub struct Frozen {
+    value: i64,
+}
+
+static FROZEN: TypeCell = TypeCell::new();
+
+extern "C" fn frozen_dealloc(object: *mut ffi::PyObject) {
+    // SAFETY: as for `base_marker_dealloc`.
+    unsafe { pyttle::class::dealloc::<Frozen>(object) }
+}
+
+/// `mp_length` through `ffi::fn_hash` (both are `Py_ssize_t (*)(PyObject *)`).
+extern "C" fn frozen_len(object: *mut ffi::PyObject) -> isize {
+    // SAFETY: CPython holds the GIL while it calls a slot.
+    let py = unsafe { Python::assume_gil_acquired() };
+    // SAFETY: `object` is the live operand of len().
+    let this = pyttle::class::payload::<Frozen>(unsafe { PyObject::borrowed(&object) });
+    pyttle::callback::ret_len(py, this.map(|it| usize::try_from(it.value).unwrap_or(0)))
+}
+
+extern "C" fn frozen_value(object: *mut ffi::PyObject, closure: *mut c_void) -> *mut ffi::PyObject {
+    let _ = closure;
+    // SAFETY: CPython holds the GIL while it calls a getter.
+    let py = unsafe { Python::assume_gil_acquired() };
+    // SAFETY: `object` is the live instance.
+    let this = pyttle::class::payload::<Frozen>(unsafe { PyObject::borrowed(&object) });
+    pyttle::callback::ret(py, this.map(|it| it.value))
+}
+
+impl PyClass for Frozen {
+    fn type_cell() -> &'static TypeCell {
+        &FROZEN
+    }
+
+    fn class_spec() -> ClassSpec {
+        let mut spec = ClassSpec::new("pydemo.Frozen\0", "An immutable class built by hand.\0", frozen_dealloc);
+        spec.immutable = true;
+        spec.member("_ptr\0", ffi::Py_T_PYSSIZET, ffi::INSTANCE_PAYLOAD_OFFSET, true, "The payload address.\0");
+        spec.slot(ffi::Py_mp_length, ffi::fn_hash(frozen_len));
+        spec.getter("value\0", "The value.\0", frozen_value);
+        // SAFETY: class_spec runs inside type_object, which the caller entered with the GIL held.
+        let py = unsafe { Python::assume_gil_acquired() };
+        match BaseMarker::type_object(py) {
+            Ok(base) => spec.base = Some(base),
+            Err(error) => spec.error = Some(error),
+        }
+        spec
+    }
+}
+
+extern "C" fn unused_method(
+    slf: *mut ffi::PyObject,
+    args: *const *mut ffi::PyObject,
+    nargs: isize,
+    kwnames: *mut ffi::PyObject,
+) -> *mut ffi::PyObject {
+    let _ = (slf, args, nargs, kwnames);
+    std::ptr::null_mut()
+}
+
+extern "C" fn unused_richcmp(slf: *mut ffi::PyObject, other: *mut ffi::PyObject, op: std::ffi::c_int) -> *mut ffi::PyObject {
+    let _ = (slf, other, op);
+    std::ptr::null_mut()
+}
+
+const REFUSED_CASES: [&str; 8] = ["__del__\0", "__new__\0", "__init__\0", "__getattribute__\0", "__setattr__\0", "__delattr__\0", "__eq__\0", "__len__\0"];
+
+pyfunctions! {
+    mod class_fns;
+
+    /// Makes an instance of a subclass of `Point` that Python defined.
+    fn point_of(py: Python, class: &PyObject, x: f64, y: f64) -> PyResult<PyObject> {
+        pyttle::class::new_instance_of::<Point>(py, class, Point { x, y })
+    }
+
+    fn sealed(value: i64) -> Sealed {
+        Sealed { value }
+    }
+
+    fn sealed_of(py: Python, class: &PyObject, value: i64) -> PyResult<PyObject> {
+        pyttle::class::new_instance_of::<Sealed>(py, class, Sealed { value })
+    }
+
+    fn frozen(py: Python, value: i64) -> PyResult<PyObject> {
+        let class = Frozen::type_object(py)?;
+        // SAFETY: the class's own type object.
+        unsafe { pyttle::class::new_instance::<Frozen>(py, class, Frozen { value }) }
+    }
+
+    fn marker(py: Python) -> PyResult<PyObject> {
+        let class = BaseMarker::type_object(py)?;
+        // SAFETY: the class's own type object.
+        unsafe { pyttle::class::new_instance::<BaseMarker>(py, class, BaseMarker) }
+    }
+
+    /// `payload`, `is_instance` and `payload_unchecked` on one object: (value or None, is_instance, value).
+    fn frozen_check(object: &PyObject) -> (Option<i64>, (bool, Option<i64>)) {
+        let checked = pyttle::class::payload::<Frozen>(object).ok().map(|it| it.value);
+        let is_instance = pyttle::class::is_instance::<Frozen>(object);
+        // SAFETY: only after `payload` succeeded, so the object is an initialized instance.
+        let unchecked = checked.map(|_| unsafe { pyttle::class::payload_unchecked::<Frozen>(object.as_ptr()) }.value);
+        (checked, (is_instance, unchecked))
+    }
+
+    /// Tries to create a class that `create_type` must refuse; the error text, or "created".
+    fn _selftest_refused(py: Python, case: usize) -> PyResult<String> {
+        let name = REFUSED_CASES.get(case).copied().ok_or_else(|| PyErr::index_error("no such case"))?;
+        let mut spec = ClassSpec::new("pydemo.Refused\0", "\0", frozen_dealloc);
+        spec.method(name, "\0", 0, unused_method);
+        if name == "__eq__\0" {
+            spec.set_richcmp(unused_richcmp);
+        }
+        spec.immutable = name == "__len__\0";
+        match pyttle::class::create_type(py, spec) {
+            Ok(_) => Ok(String::from("created")),
+            Err(error) => Ok(error.message(py)),
+        }
+    }
+
+    /// An instance whose payload was never set: `payload` must refuse it.
+    fn _selftest_uninit(py: Python) -> PyResult<f64> {
+        let class = Point::type_object(py)?;
+        // SAFETY: the type object of a pyttle class; the blank instance is released by its tp_dealloc.
+        let object = unsafe { PyObject::from_owned_ptr_or_err(py, ffi::pytl_instance_alloc(class))? };
+        Ok(pyttle::class::payload::<Point>(&object)?.x)
+    }
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    class_fns::register(module)?;
+    module.add_class::<Point>()?;
+    module.add_class::<Tag>()?;
+    module.add_class::<Countdown>()?;
+    module.add_class::<Sealed>()?;
+    module.add_class::<BaseMarker>()?;
+    module.add_class::<Frozen>()?;
+    let _ = py;
+    Ok(())
+}

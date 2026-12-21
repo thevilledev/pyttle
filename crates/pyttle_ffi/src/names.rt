@@ -1,0 +1,91 @@
+//! Names, docstrings and special-method names: the pure text rules of pyttle's registration code.
+//! `pyttle::names` re-exports them beside the functions that copy names into memory CPython keeps.
+
+use std::ffi::c_char;
+
+/// What doc comments look like after a macro joined them (`" First line.\n Second.\n"`), made into a
+/// docstring: one leading space of each line and the final newline are removed.
+pub fn clean_doc(text: &str) -> String {
+    let body = text.strip_suffix("\n").unwrap_or(text);
+    let mut cleaned = String::new();
+    for (number, line) in body.split("\n").enumerate() {
+        if number > 0 {
+            cleaned.push('\n');
+        }
+        cleaned.push_str(line.strip_prefix(" ").unwrap_or(line));
+    }
+    cleaned
+}
+
+/// The text without its final NUL, if it has one.
+pub fn without_nul(text: &'static str) -> &'static str {
+    text.strip_suffix("\0").unwrap_or(text)
+}
+
+/// The Python name of a Rust identifier: a raw identifier (`r#type`, as `stringify!` writes a function or
+/// parameter named after a Rust keyword) loses its `r#`.
+pub fn python_name(name: &'static str) -> &'static str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
+/// The part after the last dot, without the NUL: `"pydemo.Point\0"` gives `"Point"`.
+pub fn short_name(qualified: &'static str) -> &'static str {
+    let bare = without_nul(qualified);
+    match bare.rsplit_once(".") {
+        Some((_, last)) => last,
+        None => bare,
+    }
+}
+
+/// `__x__`: a name that Python treats as a special method.
+pub fn is_dunder(name: &str) -> bool {
+    name.len() > 4 && name.starts_with("__") && name.ends_with("__")
+}
+
+/// True for the special methods of binary operators and comparisons (`__add__`, `__radd__`, `__iadd__`,
+/// `__eq__`, ..): the ones that answer `NotImplemented` for an operand they do not understand.
+pub fn is_binary_dunder(name: &str) -> bool {
+    const OPERATORS: [&str; 14] = [
+        "add", "sub", "mul", "matmul", "truediv", "floordiv", "mod", "divmod", "pow", "lshift", "rshift", "and", "or",
+        "xor",
+    ];
+    const COMPARISONS: [&str; 6] = ["eq", "ne", "lt", "le", "gt", "ge"];
+    let Some(inner) = name.strip_prefix("__").and_then(|rest| rest.strip_suffix("__")) else {
+        return false;
+    };
+    if COMPARISONS.contains(&inner) {
+        return true;
+    }
+    OPERATORS.iter().any(|operator| {
+        inner == *operator || inner.strip_prefix("r") == Some(*operator) || inner.strip_prefix("i") == Some(*operator)
+    })
+}
+
+/// True for the special methods that fill a slot of the type (CPython's `slotdefs`): these are the ones the
+/// generic path of `create_type` assigns again on the finished type. Others (`__reduce__`, `__copy__`,
+/// `__enter__`, ..) are found by ordinary attribute lookup and need nothing more.
+pub fn is_slot_dunder(name: &str) -> bool {
+    const SLOTS: [&str; 81] = [
+        "__getattribute__", "__getattr__", "__setattr__", "__delattr__", "__repr__", "__hash__", "__call__",
+        "__str__", "__lt__", "__le__", "__eq__", "__ne__", "__gt__", "__ge__", "__iter__", "__next__", "__get__",
+        "__set__", "__delete__", "__init__", "__new__", "__del__", "__await__", "__aiter__", "__anext__",
+        "__add__", "__radd__", "__sub__", "__rsub__", "__mul__", "__rmul__", "__mod__", "__rmod__", "__divmod__",
+        "__rdivmod__", "__pow__", "__rpow__", "__neg__", "__pos__", "__abs__", "__bool__", "__invert__",
+        "__lshift__", "__rlshift__", "__rshift__", "__rrshift__", "__and__", "__rand__", "__xor__", "__rxor__",
+        "__or__", "__ror__", "__int__", "__float__", "__iadd__", "__isub__", "__imul__", "__imod__", "__ipow__",
+        "__ilshift__", "__irshift__", "__iand__", "__ixor__", "__ior__", "__floordiv__", "__rfloordiv__",
+        "__truediv__", "__rtruediv__", "__ifloordiv__", "__itruediv__", "__index__", "__matmul__", "__rmatmul__",
+        "__imatmul__", "__len__", "__getitem__", "__setitem__", "__delitem__", "__contains__", "__buffer__",
+        "__release_buffer__",
+    ];
+    SLOTS.contains(&name)
+}
+
+/// True when the NUL-terminated C text at `text` (null allowed) spells `wanted`.
+pub fn c_text_equals(text: *const c_char, wanted: &str) -> bool {
+    if text.is_null() {
+        return false;
+    }
+    // SAFETY: a non-null pointer here always comes from `checked`/`leaked_c_text`, so it is NUL-terminated.
+    unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes() == wanted.as_bytes()
+}

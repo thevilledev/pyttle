@@ -1,0 +1,100 @@
+// lint-case: profile=base
+//! Panicking calls in library code; the same calls in test code are fine.
+
+pub fn first(v: &[u32]) -> u32 {
+    *v.first().unwrap() //~ panic
+}
+
+pub fn parse(text: &str) -> u32 {
+    text.parse().expect("a number") //~ panic
+}
+
+pub fn branch(x: u32) -> u32 {
+    if x > 10 {
+        panic!("too big"); //~ panic
+    }
+    match x {
+        0 => unreachable!(), //~ panic
+        1 => todo!(), //~ panic
+        2 => unimplemented!(), //~ panic
+        _ => {
+            assert!(x > 2); //~ panic
+            debug_assert_eq!(x, x); //~ panic
+            x
+        }
+    }
+}
+
+pub fn qualified(v: &[u32]) -> u32 {
+    let a = Option::unwrap(v.first().copied()); //~ panic
+    a + Result::<u32, ()>::expect(Ok(1), "one") //~ panic
+}
+
+pub fn as_paths(v: Vec<Option<u32>>) -> Vec<u32> {
+    let all: Vec<u32> = v.into_iter().map(Option::unwrap).collect(); //~ panic
+    if all.is_empty() {
+        std::process::abort(); //~ panic
+    }
+    all
+}
+
+pub fn ended(stop: bool) {
+    if stop {
+        std::process::abort(); // lint: proven deliberate end of a debugging mode
+    }
+}
+
+pub fn order(a: f64, b: f64) -> std::cmp::Ordering {
+    a.partial_cmp(&b).unwrap() //~ float-order
+}
+
+pub fn waived(v: &[u32]) -> u32 {
+    v.first().copied().unwrap() // lint: proven the caller passes a non-empty slice
+}
+
+pub fn waived_block(v: &[u32]) -> u32 {
+    // lint: proven both lookups are behind the length test of the caller
+    let total = v.first().copied().unwrap() + v.last().copied().unwrap();
+    total
+}
+
+pub fn unexplained(v: &[u32]) -> u32 {
+    v.first().copied().unwrap() // lint: proven //~ waiver panic
+}
+
+pub fn unknown_waiver(v: &[u32]) -> u32 {
+    v.len() as u32 // lint: allow(panic) //~ waiver
+}
+
+pub fn text_is_not_code() -> &'static str {
+    "x.unwrap() and panic!() inside a string" // .expect( in a comment
+}
+
+#[cfg(test)]
+mod t {
+    #[test]
+    fn values() {
+        assert_eq!(super::first(&[3]), 3);
+        let n: u32 = "4".parse().unwrap();
+        assert!(n == 4);
+    }
+}
+
+#[test]
+fn free_test() {
+    assert!(super_first());
+}
+
+#[cfg(not(test))]
+pub fn not_test(v: Option<u32>) -> u32 {
+    v.unwrap() //~ panic
+}
+
+pub struct Table;
+
+// lint: proven a waiver cannot cover a whole impl //~ waiver
+impl Table {
+    pub fn get(&self, v: &[u8]) -> u8 {
+        v.first().copied().unwrap() //~ panic
+    }
+}

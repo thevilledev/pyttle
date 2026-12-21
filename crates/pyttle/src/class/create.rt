@@ -1,0 +1,157 @@
+//! `create_type`: a `ClassSpec` becomes a heap type.
+
+use super::spec::{COMPARISONS, ClassSpec};
+use crate::err::{Exc, PyErr, PyResult};
+use crate::ffi;
+use crate::names;
+use crate::object::PyObject;
+use crate::python::Python;
+use std::ffi::{CStr, c_int, c_void};
+use std::ptr::null_mut;
+
+const END_SLOT: ffi::PyType_Slot = ffi::PyType_Slot { slot: 0, pfunc: null_mut() };
+
+/// Creates the type the spec describes (`PyType_FromSpecWithBases`). Every table CPython keeps a pointer to
+/// (slots, methods, properties, members, the spec itself) is leaked: a type lives as long as the process.
+/// Special methods on the generic path are then assigned again, which makes CPython fill their slots with its
+/// standard wrappers, as for a class written in Python.
+pub fn create_type(py: Python, spec: ClassSpec) -> PyResult<PyObject> {
+    if let Some(error) = spec.error {
+        return Err(error);
+    }
+    check_dunders(&spec)?;
+    let mut flags = ffi::Py_TPFLAGS_DEFAULT;
+    if spec.subclass {
+        flags |= ffi::Py_TPFLAGS_BASETYPE;
+    }
+    if spec.new.is_none() {
+        flags |= ffi::Py_TPFLAGS_DISALLOW_INSTANTIATION;
+    }
+    if spec.immutable {
+        flags |= ffi::Py_TPFLAGS_IMMUTABLETYPE;
+    }
+    if spec.dict {
+        // The instance dict can close a reference cycle through the instance (`obj.me = obj`): such classes
+        // are GC types, with the shim's tp_traverse / tp_clear (dict and type) and GC-aware alloc and free.
+        flags |= ffi::Py_TPFLAGS_HAVE_GC;
+    }
+    let name = names::checked(spec.name)?;
+    let dunders = spec.dunders.clone();
+    let slots = build_slots(spec)?;
+    let type_spec = Box::leak(Box::new(ffi::PyType_Spec { name, basicsize: ffi::INSTANCE_SIZE, itemsize: 0, flags, slots }));
+    // SAFETY: a complete spec whose tables live forever; no bases tuple (the base, if any, is a slot).
+    let created = unsafe { PyObject::from_owned_ptr_or_err(py, ffi::PyType_FromSpecWithBases(type_spec as *mut ffi::PyType_Spec, null_mut()))? };
+    for name in dunders {
+        // SAFETY: a type object and a NUL-terminated name that lives forever.
+        let function = unsafe { PyObject::from_owned_ptr_or_err(py, ffi::PyObject_GetAttrString(created.as_ptr(), name))? };
+        // SAFETY: as above, and a live value.
+        if unsafe { ffi::PyObject_SetAttrString(created.as_ptr(), name, function.as_ptr()) } < 0 {
+            return Err(PyErr::fetch(py));
+        }
+    }
+    Ok(created)
+}
+
+/// Refuses what the generic path cannot do: special methods on an immutable type, and comparison methods
+/// beside a native `__richcmp__`.
+fn check_dunders(spec: &ClassSpec) -> PyResult<()> {
+    for name in spec.dunders.iter() {
+        // SAFETY: every entry was checked to be a NUL-terminated name by `ClassSpec::method`.
+        let text = unsafe { CStr::from_ptr(*name) }.to_str().unwrap_or("?");
+        if spec.immutable {
+            let message = format!("pyttle: special method '{}' needs a native slot on an immutable class", text);
+            return Err(PyErr::new(Exc::TypeError, message));
+        }
+        if spec.richcmp.is_some() && COMPARISONS.contains(&text) {
+            let message = format!("pyttle: method name '{}' is not supported on a native class that has __richcmp__", text);
+            return Err(PyErr::new(Exc::TypeError, message));
+        }
+    }
+    Ok(())
+}
+
+fn build_slots(spec: ClassSpec) -> PyResult<*mut ffi::PyType_Slot> {
+    let mut slots: Vec<ffi::PyType_Slot> = Vec::new();
+    push(&mut slots, ffi::Py_tp_dealloc, ffi::fn_destructor(spec.dealloc));
+    let doc = names::doc(spec.doc)?;
+    if !doc.is_null() {
+        push(&mut slots, ffi::Py_tp_doc, doc as *mut c_void);
+    }
+    if let Some(base) = spec.base {
+        push(&mut slots, ffi::Py_tp_base, base as *mut c_void);
+    }
+    if let Some(function) = spec.new {
+        push(&mut slots, ffi::Py_tp_new, ffi::fn_new(function));
+    }
+    if let Some(function) = spec.repr {
+        push(&mut slots, ffi::Py_tp_repr, ffi::fn_unary(function));
+    }
+    if let Some(function) = spec.str {
+        push(&mut slots, ffi::Py_tp_str, ffi::fn_unary(function));
+    }
+    if let Some(function) = spec.hash {
+        push(&mut slots, ffi::Py_tp_hash, ffi::fn_hash(function));
+    }
+    if let Some(function) = spec.richcmp {
+        push(&mut slots, ffi::Py_tp_richcompare, ffi::fn_richcmp(function));
+    }
+    if let Some(function) = spec.getbuffer {
+        push(&mut slots, ffi::Py_bf_getbuffer, ffi::fn_getbuffer(function));
+    }
+    if let Some(function) = spec.releasebuffer {
+        push(&mut slots, ffi::Py_bf_releasebuffer, ffi::fn_releasebuffer(function));
+    }
+    if !spec.methods.is_empty() {
+        let mut methods = spec.methods;
+        methods.push(ffi::PyMethodDef { ml_name: std::ptr::null(), ml_meth: null_mut(), ml_flags: 0, ml_doc: std::ptr::null() });
+        push(&mut slots, ffi::Py_tp_methods, methods.leak().as_mut_ptr() as *mut c_void);
+    }
+    let mut getset = spec.getset;
+    if spec.dict {
+        push(&mut slots, ffi::Py_tp_traverse, ffi::pytl_gc_slot(ffi::PYTL_GC_TRAVERSE));
+        push(&mut slots, ffi::Py_tp_clear, ffi::pytl_gc_slot(ffi::PYTL_GC_CLEAR));
+        // PyType_FromSpec gives a heap type an instance dict but not the `__dict__` attribute; CPython's own
+        // functions are not stored here (their Rattle-side address is not C's), they are called.
+        let (get, set) = (ffi::fn_getter(dict_get), ffi::fn_setter(dict_set));
+        getset.push(ffi::PyGetSetDef { name: c"__dict__".as_ptr(), get, set, doc: std::ptr::null(), closure: null_mut() });
+    }
+    if !getset.is_empty() {
+        getset.push(ffi::PyGetSetDef { name: std::ptr::null(), get: null_mut(), set: null_mut(), doc: std::ptr::null(), closure: null_mut() });
+        push(&mut slots, ffi::Py_tp_getset, getset.leak().as_mut_ptr() as *mut c_void);
+    }
+    let mut members = spec.members;
+    if spec.weakref {
+        members.push(offset_member(c"__weaklistoffset__", ffi::INSTANCE_WEAKLIST_OFFSET));
+    }
+    if spec.dict {
+        members.push(offset_member(c"__dictoffset__", ffi::INSTANCE_DICT_OFFSET));
+    }
+    if !members.is_empty() {
+        members.push(ffi::PyMemberDef { name: std::ptr::null(), type_code: 0, offset: 0, flags: 0, doc: std::ptr::null() });
+        push(&mut slots, ffi::Py_tp_members, members.leak().as_mut_ptr() as *mut c_void);
+    }
+    for extra in spec.slots {
+        push(&mut slots, extra.slot, extra.pfunc);
+    }
+    slots.push(END_SLOT);
+    Ok(slots.leak().as_mut_ptr())
+}
+
+fn push(slots: &mut Vec<ffi::PyType_Slot>, slot: c_int, pfunc: *mut c_void) {
+    slots.push(ffi::PyType_Slot { slot, pfunc });
+}
+
+/// The member through which `PyType_FromSpec` learns where an instance keeps its weak list or dict.
+fn offset_member(name: &'static CStr, offset: isize) -> ffi::PyMemberDef {
+    ffi::PyMemberDef { name: name.as_ptr(), type_code: ffi::Py_T_PYSSIZET, offset, flags: ffi::Py_READONLY, doc: std::ptr::null() }
+}
+
+extern "C" fn dict_get(object: *mut ffi::PyObject, closure: *mut c_void) -> *mut ffi::PyObject {
+    // SAFETY: CPython calls a getter with the GIL, for a live instance of a class with an instance dict.
+    unsafe { ffi::PyObject_GenericGetDict(object, closure) }
+}
+
+extern "C" fn dict_set(object: *mut ffi::PyObject, value: *mut ffi::PyObject, closure: *mut c_void) -> c_int {
+    // SAFETY: as above; CPython refuses a deletion or a value that is not a dict.
+    unsafe { ffi::PyObject_GenericSetDict(object, value, closure) }
+}

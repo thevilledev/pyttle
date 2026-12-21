@@ -1,0 +1,49 @@
+//! Checked mode: `PYTTLE_CHECKED=1` in the environment at import turns on consistency checks of
+//! results, pending exceptions, the GIL and reference counts. Without it each check costs one load.
+
+use crate::err::{Exc, PyErr, PyResult};
+use crate::ffi;
+use crate::python::Python;
+
+pub use pyttle_ffi::checked::{alive, gil, on, set};
+
+/// An error unless no exception is pending: a trampoline was entered while one was set.
+pub fn entry(py: Python, function: &str) -> PyResult<()> {
+    if !PyErr::occurred(py) {
+        return Ok(());
+    }
+    let pending = PyErr::fetch(py);
+    let message = format!("pyttle: {}() was called with an exception set", function);
+    Err(PyErr::new(Exc::SystemError, message).with_cause(py, pending))
+}
+
+/// What a trampoline is about to return must be a value **xor** a pending exception. Otherwise the value is
+/// released and a `SystemError` is left instead.
+pub fn result(py: Python, value: *mut ffi::PyObject) -> *mut ffi::PyObject {
+    let pending = PyErr::occurred(py);
+    if !value.is_null() && pending {
+        // SAFETY: the trampoline owned this reference and gives it up here.
+        unsafe { ffi::Py_DecRef(value) };
+        let cause = PyErr::fetch(py);
+        PyErr::new(Exc::SystemError, "pyttle: result with an exception set").with_cause(py, cause).restore(py);
+        return std::ptr::null_mut();
+    }
+    if value.is_null() && !pending {
+        PyErr::new(Exc::SystemError, "pyttle: NULL without an exception").restore(py);
+    }
+    value
+}
+
+/// The same for trampolines that return a status: `failed` says that the status reports an error.
+pub fn status(py: Python, failed: bool) -> bool {
+    let pending = PyErr::occurred(py);
+    if !failed && pending {
+        let cause = PyErr::fetch(py);
+        PyErr::new(Exc::SystemError, "pyttle: result with an exception set").with_cause(py, cause).restore(py);
+        return true;
+    }
+    if failed && !pending {
+        PyErr::new(Exc::SystemError, "pyttle: NULL without an exception").restore(py);
+    }
+    failed
+}

@@ -1,0 +1,50 @@
+# Workspace manifest. The tools under tools/ read it; tools/rattle_manifest.py describes the keys.
+
+[package]
+license = "Apache-2.0"
+
+# The framework. A crate that depends on pyttle also links its C shim.
+
+[crates.pyttle_ffi]
+path = "crates/pyttle_ffi"
+
+[crates.pyttle]
+path = "crates/pyttle"
+deps = ["pyttle_ffi"]
+csrc = ["crates/pyttle/csrc/pyshim.c"]
+max_lines = 6000
+
+# The test extension: every feature of the framework has a function or class in it (tests/py/pydemo).
+
+[crates.pydemo]
+path = "crates/pydemo"
+deps = ["pyttle"]
+kind = "pyext"
+
+# Examples, each with a README, a demo and a test.
+
+[crates.hello]
+path = "examples/hello"
+deps = ["pyttle"]
+kind = "pyext"
+
+[crates.polynomial]
+path = "examples/polynomial"
+deps = ["pyttle"]
+kind = "pyext"
+
+[crates.rolling]
+path = "examples/rolling"
+deps = ["pyttle"]
+kind = "pyext"
+
+[crates.primes]
+path = "examples/primes"
+deps = ["pyttle"]
+kind = "pyext"
+
+[crates.ufuncs]
+path = "examples/ufuncs"
+deps = ["pyttle"]
+kind = "pyext"
+csrc = ["examples/ufuncs/csrc/npshim.c"]

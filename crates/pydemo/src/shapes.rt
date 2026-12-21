@@ -1,0 +1,337 @@
+//! Macro corner cases (test_macros.py) and a worked example.
+//!
+//! The example is in `mod example` below: it is a second module of this shared
+//! object (`pydemo_example`, loaded with `ExtensionFileLoader`), and its three allocator lines are in the crate
+//! root (`lib.rt`), where a global allocator must be. The corner cases are what only the macros decide: trailing commas, zero parameters, `py: Python`
+//! anywhere, defaults that are calls or name earlier parameters, docs with quotes and backslashes, parameters
+//! named like the macros' own locals, a function named like its parameter, groups and classes of 40 items (the
+//! limit of one invocation), and slot methods that take `py: Python`.
+
+use pyttle::{CompareOp, IntoPyObject, PyModule, PyObject, PyResult, Python, pyclass, pyfunctions};
+
+pyfunctions! {
+    mod corner_fns;
+
+    fn trailing(a: i64, b: i64 = 3,) -> i64 {
+        a.wrapping_mul(b)
+    }
+
+    fn zero() -> &'static str {
+        "zero"
+    }
+
+    fn py_alone(py: Python) -> bool {
+        let _ = py;
+        true
+    }
+
+    /// Two tokens around one argument.
+    fn two_tokens(py: Python, a: i64, py2: Python,) -> i64 {
+        let _ = (py, py2);
+        a
+    }
+
+    /// Defaults that are calls (a macro, a path call).
+    fn call_default(items: Vec<i64> = vec![1, 2, 3], label: String = String::from("dflt")) -> (Vec<i64>, String) {
+        (items, label)
+    }
+
+    /// Defaults that name the parameters before them.
+    fn earlier(a: i64, b: i64 = a.wrapping_mul(2), c: i64 = a.wrapping_add(b)) -> (i64, i64, i64) {
+        (a, b, c)
+    }
+
+    /// Quotes "double" and 'single', a backslash \ and \n kept as text.
+    ///
+    /// A second paragraph with a tab\there and a closing quote".
+    fn quoted() -> i64 {
+        1
+    }
+
+    /// Parameters named like the locals and paths a trampoline uses.
+    fn hygiene(module: i64, specs: i64, slots: i64, result: i64, error: i64, args: i64, nargs: i64, glue: i64) -> i64 {
+        [module, specs, slots, result, error, args, nargs, glue].iter().fold(0i64, |sum, it| sum.wrapping_add(*it))
+    }
+
+    /// A function named like its own parameter.
+    fn value(value: i64) -> i64 {
+        value.wrapping_neg()
+    }
+}
+
+// A second glue module in the same file.
+pyfunctions! {
+    mod corner_more_fns;
+
+    fn also(value: Option<i64> = None,) -> Option<i64> { value }
+
+    /// Builds a Wide (the 40-method class has no constructor of its own).
+    fn wide(base: i64) -> Wide { Wide { base } }
+}
+
+// A group of exactly 40 functions: the limit of one invocation.
+pyfunctions! {
+    mod forty_fns;
+
+    fn f00(x: i64 = 0) -> i64 { x }
+    fn f01(x: i64 = 1) -> i64 { x }
+    fn f02(x: i64 = 2) -> i64 { x }
+    fn f03(x: i64 = 3) -> i64 { x }
+    fn f04(x: i64 = 4) -> i64 { x }
+    fn f05(x: i64 = 5) -> i64 { x }
+    fn f06(x: i64 = 6) -> i64 { x }
+    fn f07(x: i64 = 7) -> i64 { x }
+    fn f08(x: i64 = 8) -> i64 { x }
+    fn f09(x: i64 = 9) -> i64 { x }
+    fn f10(x: i64 = 10) -> i64 { x }
+    fn f11(x: i64 = 11) -> i64 { x }
+    fn f12(x: i64 = 12) -> i64 { x }
+    fn f13(x: i64 = 13) -> i64 { x }
+    fn f14(x: i64 = 14) -> i64 { x }
+    fn f15(x: i64 = 15) -> i64 { x }
+    fn f16(x: i64 = 16) -> i64 { x }
+    fn f17(x: i64 = 17) -> i64 { x }
+    fn f18(x: i64 = 18) -> i64 { x }
+    fn f19(x: i64 = 19) -> i64 { x }
+    fn f20(x: i64 = 20) -> i64 { x }
+    fn f21(x: i64 = 21) -> i64 { x }
+    fn f22(x: i64 = 22) -> i64 { x }
+    fn f23(x: i64 = 23) -> i64 { x }
+    fn f24(x: i64 = 24) -> i64 { x }
+    fn f25(x: i64 = 25) -> i64 { x }
+    fn f26(x: i64 = 26) -> i64 { x }
+    fn f27(x: i64 = 27) -> i64 { x }
+    fn f28(x: i64 = 28) -> i64 { x }
+    fn f29(x: i64 = 29) -> i64 { x }
+    fn f30(x: i64 = 30) -> i64 { x }
+    fn f31(x: i64 = 31) -> i64 { x }
+    fn f32(x: i64 = 32) -> i64 { x }
+    fn f33(x: i64 = 33) -> i64 { x }
+    fn f34(x: i64 = 34) -> i64 { x }
+    fn f35(x: i64 = 35) -> i64 { x }
+    fn f36(x: i64 = 36) -> i64 { x }
+    fn f37(x: i64 = 37) -> i64 { x }
+    fn f38(x: i64 = 38) -> i64 { x }
+    fn f39(x: i64 = 39) -> i64 { x }
+}
+
+/// Exactly 40 methods: the limit of one invocation.
+pub struct Wide {
+    base: i64,
+}
+
+pyclass! {
+    mod wide_py;
+
+    /// A class of 40 methods.
+    class Wide("pydemo.Wide") {
+        fn m00(&self) -> i64 { self.base.wrapping_add(0) }
+        fn m01(&self) -> i64 { self.base.wrapping_add(1) }
+        fn m02(&self) -> i64 { self.base.wrapping_add(2) }
+        fn m03(&self) -> i64 { self.base.wrapping_add(3) }
+        fn m04(&self) -> i64 { self.base.wrapping_add(4) }
+        fn m05(&self) -> i64 { self.base.wrapping_add(5) }
+        fn m06(&self) -> i64 { self.base.wrapping_add(6) }
+        fn m07(&self) -> i64 { self.base.wrapping_add(7) }
+        fn m08(&self) -> i64 { self.base.wrapping_add(8) }
+        fn m09(&self) -> i64 { self.base.wrapping_add(9) }
+        fn m10(&self) -> i64 { self.base.wrapping_add(10) }
+        fn m11(&self) -> i64 { self.base.wrapping_add(11) }
+        fn m12(&self) -> i64 { self.base.wrapping_add(12) }
+        fn m13(&self) -> i64 { self.base.wrapping_add(13) }
+        fn m14(&self) -> i64 { self.base.wrapping_add(14) }
+        fn m15(&self) -> i64 { self.base.wrapping_add(15) }
+        fn m16(&self) -> i64 { self.base.wrapping_add(16) }
+        fn m17(&self) -> i64 { self.base.wrapping_add(17) }
+        fn m18(&self) -> i64 { self.base.wrapping_add(18) }
+        fn m19(&self) -> i64 { self.base.wrapping_add(19) }
+        fn m20(&self) -> i64 { self.base.wrapping_add(20) }
+        fn m21(&self) -> i64 { self.base.wrapping_add(21) }
+        fn m22(&self) -> i64 { self.base.wrapping_add(22) }
+        fn m23(&self) -> i64 { self.base.wrapping_add(23) }
+        fn m24(&self) -> i64 { self.base.wrapping_add(24) }
+        fn m25(&self) -> i64 { self.base.wrapping_add(25) }
+        fn m26(&self) -> i64 { self.base.wrapping_add(26) }
+        fn m27(&self) -> i64 { self.base.wrapping_add(27) }
+        fn m28(&self) -> i64 { self.base.wrapping_add(28) }
+        fn m29(&self) -> i64 { self.base.wrapping_add(29) }
+        fn m30(&self) -> i64 { self.base.wrapping_add(30) }
+        fn m31(&self) -> i64 { self.base.wrapping_add(31) }
+        fn m32(&self) -> i64 { self.base.wrapping_add(32) }
+        fn m33(&self) -> i64 { self.base.wrapping_add(33) }
+        fn m34(&self) -> i64 { self.base.wrapping_add(34) }
+        fn m35(&self) -> i64 { self.base.wrapping_add(35) }
+        fn m36(&self) -> i64 { self.base.wrapping_add(36) }
+        fn m37(&self) -> i64 { self.base.wrapping_add(37) }
+        fn m38(&self) -> i64 { self.base.wrapping_add(38) }
+        fn m39(&self) -> i64 { self.base.wrapping_add(39) }
+    }
+}
+
+pub struct Gauge {
+    value: f64,
+}
+
+pyclass! {
+    mod gauge_py;
+
+    /// Slot methods with `py: Python`, and methods whose parameters are named like other methods.
+    class Gauge("pydemo.Gauge", subclass) {
+        #[new]
+        fn new(value: f64 = 1.0,) -> PyResult<Gauge> {
+            Ok(Gauge { value })
+        }
+
+        /// The value.
+        #[getter]
+        fn value(&self) -> f64 { self.value }
+
+        #[getter]
+        fn label(&self, py: Python) -> String {
+            let _ = py;
+            format!("gauge {}", self.value)
+        }
+
+        /// `value` is also the getter's name.
+        fn scaled(&self, value: f64) -> f64 { self.value * value }
+
+        fn times(&self, py: Python, factor: f64 = 2.0,) -> f64 {
+            let _ = py;
+            self.value * factor
+        }
+
+        /// `scaled` is also a method's name.
+        fn offset(&self, scaled: f64 = 0.5) -> f64 { self.value + scaled }
+
+        #[staticmethod]
+        fn unit(py: Python,) -> Gauge {
+            let _ = py;
+            Gauge { value: 1.0 }
+        }
+
+        fn __repr__(&self, py: Python) -> String {
+            let _ = py;
+            format!("Gauge({:?})", self.value)
+        }
+
+        fn __str__(&self, py: Python,) -> String {
+            let _ = py;
+            format!("{} units", self.value)
+        }
+
+        fn __hash__(&self, py: Python) -> PyResult<isize> {
+            let _ = py;
+            Ok(self.value.to_bits() as isize)
+        }
+
+        fn __richcmp__(&self, other: &Gauge, op: CompareOp, py: Python) -> PyResult<PyObject> {
+            match op {
+                CompareOp::Eq => (self.value == other.value).into_pyobject(py),
+                CompareOp::Lt => (self.value < other.value).into_pyobject(py),
+                _ => Ok(py.not_implemented()),
+            }
+        }
+    }
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    let _ = py;
+    corner_fns::register(module)?;
+    corner_more_fns::register(module)?;
+    forty_fns::register(module)?;
+    module.add_class::<Wide>()?;
+    module.add_class::<Gauge>()
+}
+
+/// A complete small module (see the file comment).
+mod example {
+    use pyttle::{CompareOp, Exc, ExcCell, IntoPyObject, PyBuffer, PyErr, PyModule, PyObject, PyResult, Python,
+                   pyclass, pyfunctions, pymodule};
+
+    pub static DEMO_ERROR: ExcCell = ExcCell::new();                     // an exception class
+
+    pyfunctions! {
+        mod demo_fns;
+
+        /// Scales `value`, by 2 unless told otherwise.
+        fn scale(value: f64, factor: f64 = 2.0) -> f64 {
+            value * factor
+        }
+
+        /// The mean of a float64 buffer. Releases the GIL while it sums.
+        fn mean(py: Python, values: PyBuffer<f64>) -> PyResult<f64> {     // a buffer-consuming function
+            let data = values.as_slice();
+            if data.is_empty() {
+                return Err(DEMO_ERROR.err("mean of an empty buffer"));
+            }
+            let sum = py.allow_threads(|| data.iter().sum::<f64>());
+            Ok(sum / data.len() as f64)
+        }
+    }
+
+    pub struct Point { x: f64, y: f64 }
+
+    pyclass! {
+        mod point_py;
+
+        /// A point in the plane.
+        class Point("pydemo_example.Point", subclass, weakref) {
+            #[new]
+            fn new(x: f64, y: f64 = 0.0) -> PyResult<Point> {
+                if x.is_nan() || y.is_nan() {
+                    return Err(PyErr::new(Exc::ValueError, "NaN coordinate"));
+                }
+                Ok(Point { x, y })
+            }
+
+            /// The first coordinate.
+            #[getter]
+            fn x(&self) -> f64 { self.x }
+
+            #[getter]
+            fn y(&self) -> f64 { self.y }
+
+            /// The distance to another point.
+            fn distance(&self, other: &Point) -> f64 {
+                // sqrt is exact IEEE arithmetic on both builds; `hypot` is the build's own libm
+                let (dx, dy) = (self.x - other.x, self.y - other.y);
+                (dx * dx + dy * dy).sqrt()
+            }
+
+            fn moved(&self, dx: f64 = 0.0, dy: f64 = 0.0) -> Point {
+                Point { x: self.x + dx, y: self.y + dy }
+            }
+
+            #[staticmethod]
+            fn origin() -> Point { Point { x: 0.0, y: 0.0 } }
+
+            fn __repr__(&self) -> String { format!("Point({:?}, {:?})", self.x, self.y) }
+
+            fn __hash__(&self) -> PyResult<isize> {
+                Ok((self.x.to_bits() ^ self.y.to_bits().rotate_left(17)) as isize)
+            }
+
+            fn __richcmp__(&self, other: &Point, op: CompareOp) -> PyResult<PyObject> {
+                // SAFETY: a slot method runs inside its trampoline, which holds the GIL.
+                let py = unsafe { Python::assume_gil_acquired() };       // or take `py: Python` as the last parameter
+                match op {
+                    CompareOp::Eq => (self.x == other.x && self.y == other.y).into_pyobject(py),
+                    CompareOp::Ne => (self.x != other.x || self.y != other.y).into_pyobject(py),
+                    _ => Ok(py.not_implemented()),
+                }
+            }
+
+            fn __len__(&self) -> usize { 2 }
+        }
+    }
+
+    fn pydemo_init(py: Python, module: &PyModule) -> PyResult<()> {
+        demo_fns::register(module)?;
+        module.add_class::<Point>()?;
+        module.add(c"DemoError", DEMO_ERROR.create(py, c"pydemo_example.DemoError", c"Raised by the demo.", Exc::ValueError)?)?;
+        module.add(c"ANSWER", 42i64)?;
+        Ok(())
+    }
+
+    pymodule!(PyInit_pydemo_example, "pydemo_example", "The pyttle demo module.", pydemo_init);
+}

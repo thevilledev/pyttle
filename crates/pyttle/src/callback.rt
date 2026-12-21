@@ -1,0 +1,164 @@
+//! What trampolines call to hand a result back to CPython: an owned pointer, or NULL / -1 with the
+//! exception set. In checked mode every exit is checked for "a value xor an exception".
+//!
+//! The re-entrancy depth guard lives here too: every trampoline counts itself in a per-thread
+//! counter for as long as it runs, and a call that would nest deeper than the limit raises `RecursionError`
+//! before any user code runs. CPython 3.12 and later bound such chains themselves (C recursion counting);
+//! 3.11 does not, and a chain Python -> Rattle -> Python -> .. under a high `sys.setrecursionlimit` would
+//! otherwise end in a stack overflow (SIGTRAP on the Rattle build, SIGSEGV on the shadow build).
+
+use crate::checked;
+use crate::conv::PyReturn;
+use crate::err::{Exc, PyErr, PyResult};
+use crate::ffi;
+use crate::names;
+use crate::python::Python;
+use std::cell::Cell;
+use std::ffi::c_int;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The default limit of nested trampoline entries per thread. Measured on 3.11 with an unlimited recursion
+/// limit: a Python <-> `apply` chain overflows the 8 MiB C stack of the shadow build at about 7,000 levels and
+/// the 16 MiB borrowed stack of the Rattle build at about 11,000; 3.12 and 3.13 raise `RecursionError` at
+/// about 5,000 on their own.
+pub const DEFAULT_DEPTH_LIMIT: usize = 2000;
+
+static DEPTH_LIMIT: AtomicUsize = AtomicUsize::new(DEFAULT_DEPTH_LIMIT);
+
+thread_local! {
+    static DEPTH: Cell<usize> = Cell::new(0);
+}
+
+/// One trampoline's place in the per-thread nesting count; dropping it leaves.
+pub struct Entry {
+    _private: (),
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Enters one more level of native calls on this thread: `RecursionError` when the limit is reached.
+pub fn enter() -> PyResult<Entry> {
+    let limit = DEPTH_LIMIT.load(Ordering::Relaxed);
+    DEPTH.with(|depth| {
+        let now = depth.get();
+        if now >= limit {
+            let message = format!("maximum nesting depth of native calls exceeded ({})", limit);
+            return Err(PyErr::new(Exc::RecursionError, message));
+        }
+        depth.set(now.saturating_add(1));
+        Ok(Entry { _private: () })
+    })
+}
+
+/// The number of trampolines running on this thread (the caller's own included).
+pub fn depth() -> usize {
+    DEPTH.with(|depth| depth.get())
+}
+
+/// Sets the nesting limit for all threads (at least 1) and returns the previous one.
+pub fn set_depth_limit(limit: usize) -> usize {
+    DEPTH_LIMIT.swap(limit.max(1), Ordering::Relaxed)
+}
+
+/// The result as an owned pointer; an error is raised and NULL returned.
+pub fn ret<R: PyReturn>(py: Python, result: R) -> *mut ffi::PyObject {
+    let pointer = match result.into_py_result(py) {
+        Ok(object) => object.into_ptr(),
+        Err(error) => {
+            error.restore(py);
+            null_mut()
+        }
+    };
+    if checked::on() { checked::result(py, pointer) } else { pointer }
+}
+
+/// The error of a `Result<T, E: Into<PyErr>>` that a user function returned (a binding crate's own error type).
+pub fn into_err<E: Into<PyErr>>(error: E) -> PyErr {
+    error.into()
+}
+
+/// `Result<T, E: Into<PyErr>>` as a `PyResult<T>`.
+pub fn into_result<T, E: Into<PyErr>>(result: Result<T, E>) -> PyResult<T> {
+    result.map_err(into_err)
+}
+
+/// Raises the error; returns NULL.
+pub fn fail(py: Python, error: PyErr) -> *mut ffi::PyObject {
+    error.restore(py);
+    if checked::on() { checked::result(py, null_mut()) } else { null_mut() }
+}
+
+/// `fail` for a method named `name`: a binary operator that could not convert its operand answers
+/// `NotImplemented` instead, so that Python tries the reflected method of the other operand.
+pub fn fail_method(py: Python, error: PyErr, name: &'static str) -> *mut ffi::PyObject {
+    if error.is_argument() && names::is_binary_dunder(names::without_nul(name)) {
+        return py.not_implemented().into_ptr();
+    }
+    fail(py, error)
+}
+
+/// The other operand of `__richcmp__` could not be converted: an instance that is mutably borrowed raises its
+/// `RuntimeError`, as `self` does (also `RecursionError`, `MemoryError`, `SystemError` and `KeyboardInterrupt`);
+/// any other failure (a `TypeError` for an operand of another type, an `OverflowError` for `x == 10**30` against
+/// an integer parameter) answers `NotImplemented`, so that `==` keeps working for unrelated values.
+pub fn fail_operand(py: Python, error: PyErr) -> *mut ffi::PyObject {
+    let raised = [Exc::RuntimeError, Exc::MemoryError, Exc::SystemError, Exc::KeyboardInterrupt];
+    if raised.iter().any(|kind| error.is_instance_of(py, *kind)) {
+        return fail(py, error);
+    }
+    py.not_implemented().into_ptr()
+}
+
+/// For `tp_hash`: -1 means "error", so a hash of -1 becomes -2, as CPython does for its own types.
+pub fn ret_hash(py: Python, result: PyResult<isize>) -> isize {
+    let hash = match result {
+        Ok(-1) => -2,
+        Ok(hash) => hash,
+        Err(error) => {
+            error.restore(py);
+            -1
+        }
+    };
+    if checked::on() && checked::status(py, hash == -1) { -1 } else { hash }
+}
+
+/// For slots that return a status (setters, `getbuffer`): 0, or -1 with the exception set.
+pub fn ret_int(py: Python, result: PyResult<()>) -> c_int {
+    let status = match result {
+        Ok(()) => 0,
+        Err(error) => {
+            error.restore(py);
+            -1
+        }
+    };
+    if checked::on() && checked::status(py, status == -1) { -1 } else { status }
+}
+
+/// `ret_hash` of an error: raises it, returns -1.
+pub fn fail_hash(py: Python, error: PyErr) -> isize {
+    ret_hash(py, Err(error))
+}
+
+/// `ret_int` of an error: raises it, returns -1.
+pub fn fail_int(py: Python, error: PyErr) -> c_int {
+    ret_int(py, Err(error))
+}
+
+/// For length slots (`sq_length`, `mp_length`): the length, or -1 with the exception set.
+pub fn ret_len(py: Python, result: PyResult<usize>) -> isize {
+    let length = match result.and_then(|length| {
+        isize::try_from(length).map_err(|_| PyErr::overflow_error("length does not fit in Py_ssize_t"))
+    }) {
+        Ok(length) => length,
+        Err(error) => {
+            error.restore(py);
+            -1
+        }
+    };
+    if checked::on() && checked::status(py, length == -1) { -1 } else { length }
+}

@@ -1,0 +1,168 @@
+//! Maps and sets: `BTreeMap` / `HashMap` from and to `dict`, `BTreeSet` / `HashSet` from and to
+//! `set`. Only a `dict` (or a `set` / `frozenset`) is accepted, never an arbitrary mapping or iterable. The
+//! container is copied first (`PyDict::items`, `PySet::items`), so no Python code runs while it is walked; keys
+//! and values are then converted from the copy and must own their data (`SeqItem`). Two keys that are equal
+//! after conversion keep the last value, as `dict(pairs)` does.
+
+use crate::conv::{FromPyObject, IntoPyObject, ListItem, PyReturn, SeqItem};
+use crate::err::{Exc, PyErr, PyResult};
+use crate::object::PyObject;
+use crate::python::Python;
+use crate::types::{PyDict, PySet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::Hash;
+
+crate::impl_list_item!(PySet, crate::types::PySlice, crate::types::PyIterator);
+crate::__pyt_seq_item!(PySet, crate::types::PySlice);
+
+/// `T` from one element; a `TypeError` says which part of the container it came from.
+fn element<T: SeqItem>(object: &PyObject, what: &str) -> PyResult<T> {
+    let py = object.py();
+    match T::extract(object) {
+        Err(error) if error.is_instance_of(py, Exc::TypeError) => {
+            Err(PyErr::new(Exc::TypeError, format!("{}: {}", what, error.message(py))))
+        }
+        other => other,
+    }
+}
+
+/// The converted pairs of a dict argument, in the dict's order.
+fn pairs<K: SeqItem, V: SeqItem>(object: &PyObject) -> PyResult<Vec<(K, V)>> {
+    let snapshot = <&PyDict as FromPyObject>::extract(object)?.items()?;
+    let mut pairs: Vec<(K, V)> = Vec::new();
+    pairs.try_reserve_exact(snapshot.len())?;
+    for (key, value) in &snapshot {
+        pairs.push((element(key, "dict key")?, element(value, "dict value")?));
+    }
+    Ok(pairs)
+}
+
+/// The converted items of a set or frozenset argument.
+fn members<T: SeqItem>(object: &PyObject) -> PyResult<Vec<T>> {
+    let snapshot = <&PySet as FromPyObject>::extract(object)?.items()?;
+    let mut items: Vec<T> = Vec::new();
+    items.try_reserve_exact(snapshot.len())?;
+    for item in &snapshot {
+        items.push(element(item, "set item")?);
+    }
+    Ok(items)
+}
+
+/// A dict of converted pairs; a failed conversion stops at that pair.
+fn to_dict<K: IntoPyObject, V: IntoPyObject, I: Iterator<Item = (K, V)>>(py: Python, entries: I) -> PyResult<PyObject> {
+    let dict = PyDict::new(py)?;
+    for (key, value) in entries {
+        dict.set(key, value)?;
+    }
+    Ok(dict.into_object())
+}
+
+/// A set of converted items.
+fn to_set<T: IntoPyObject, I: Iterator<Item = T>>(py: Python, entries: I) -> PyResult<PyObject> {
+    let set = PySet::new(py, Vec::new())?;
+    for item in entries {
+        set.add(item)?;
+    }
+    Ok(set.into_object())
+}
+
+impl<'a, K: SeqItem + Ord, V: SeqItem> FromPyObject<'a> for BTreeMap<K, V> {
+    fn extract(object: &'a PyObject) -> PyResult<BTreeMap<K, V>> {
+        let mut map = BTreeMap::new();
+        for (key, value) in pairs::<K, V>(object)? {
+            map.insert(key, value);
+        }
+        Ok(map)
+    }
+}
+
+impl<'a, K: SeqItem + Eq + Hash, V: SeqItem> FromPyObject<'a> for HashMap<K, V> {
+    fn extract(object: &'a PyObject) -> PyResult<HashMap<K, V>> {
+        let entries = pairs::<K, V>(object)?;
+        let mut map = HashMap::new();
+        map.try_reserve(entries.len())?;
+        for (key, value) in entries {
+            map.insert(key, value);
+        }
+        Ok(map)
+    }
+}
+
+impl<'a, T: SeqItem + Ord> FromPyObject<'a> for BTreeSet<T> {
+    fn extract(object: &'a PyObject) -> PyResult<BTreeSet<T>> {
+        let mut set = BTreeSet::new();
+        for item in members::<T>(object)? {
+            set.insert(item);
+        }
+        Ok(set)
+    }
+}
+
+impl<'a, T: SeqItem + Eq + Hash> FromPyObject<'a> for HashSet<T> {
+    fn extract(object: &'a PyObject) -> PyResult<HashSet<T>> {
+        let items = members::<T>(object)?;
+        let mut set = HashSet::new();
+        set.try_reserve(items.len())?;
+        for item in items {
+            set.insert(item);
+        }
+        Ok(set)
+    }
+}
+
+impl<K: IntoPyObject, V: IntoPyObject> IntoPyObject for BTreeMap<K, V> {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        to_dict(py, self.into_iter())
+    }
+}
+
+impl<K: IntoPyObject, V: IntoPyObject> IntoPyObject for HashMap<K, V> {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        to_dict(py, self.into_iter())
+    }
+}
+
+impl<T: IntoPyObject> IntoPyObject for BTreeSet<T> {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        to_set(py, self.into_iter())
+    }
+}
+
+impl<T: IntoPyObject> IntoPyObject for HashSet<T> {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        to_set(py, self.into_iter())
+    }
+}
+
+impl<K: IntoPyObject, V: IntoPyObject> PyReturn for BTreeMap<K, V> {
+    fn into_py_result(self, py: Python) -> PyResult<PyObject> {
+        self.into_pyobject(py)
+    }
+}
+
+impl<K: IntoPyObject, V: IntoPyObject> PyReturn for HashMap<K, V> {
+    fn into_py_result(self, py: Python) -> PyResult<PyObject> {
+        self.into_pyobject(py)
+    }
+}
+
+impl<T: IntoPyObject> PyReturn for BTreeSet<T> {
+    fn into_py_result(self, py: Python) -> PyResult<PyObject> {
+        self.into_pyobject(py)
+    }
+}
+
+impl<T: IntoPyObject> PyReturn for HashSet<T> {
+    fn into_py_result(self, py: Python) -> PyResult<PyObject> {
+        self.into_pyobject(py)
+    }
+}
+
+impl<K: IntoPyObject, V: IntoPyObject> ListItem for BTreeMap<K, V> {}
+impl<K: IntoPyObject, V: IntoPyObject> ListItem for HashMap<K, V> {}
+impl<T: IntoPyObject> ListItem for BTreeSet<T> {}
+impl<T: IntoPyObject> ListItem for HashSet<T> {}
+impl<K: SeqItem + Ord, V: SeqItem> SeqItem for BTreeMap<K, V> {}
+impl<K: SeqItem + Eq + Hash, V: SeqItem> SeqItem for HashMap<K, V> {}
+impl<T: SeqItem + Ord> SeqItem for BTreeSet<T> {}
+impl<T: SeqItem + Eq + Hash> SeqItem for HashSet<T> {}

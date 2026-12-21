@@ -1,0 +1,23 @@
+#!/bin/sh
+# Every check of the repository: lint, macro sizes, the tests of the tools and the documentation, the test extension
+# and the examples.
+#
+#   sh tools/check.sh [shadow] [rattle]    default: shadow, and rattle if $RATTLE and $RATTLE_STD are set
+#
+# PYTHON names the interpreter (default python3); it needs pytest, and numpy for the array tests. The documentation is
+# always tested on every backend there is.
+set -eu
+cd "$(dirname "$0")/.."
+python=${PYTHON:-python3}
+if [ $# -eq 0 ]; then
+    set -- shadow
+    if [ -n "${RATTLE:-}" ] && [ -n "${RATTLE_STD:-}" ]; then set -- shadow rattle; fi
+fi
+
+set -x
+"$python" tools/lint_rt.py crates examples
+"$python" tools/pyext.py check-macros pydemo examples >/dev/null
+"$python" -m pytest -q
+for backend in "$@"; do
+    "$python" tools/pyext.py test pydemo examples --backend "$backend"
+done

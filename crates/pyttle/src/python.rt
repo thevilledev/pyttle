@@ -1,0 +1,118 @@
+//! The GIL token and the interpreter's singletons.
+
+use crate::err::{PyErr, PyResult};
+use crate::ffi;
+use crate::object::PyObject;
+use std::ffi::{CStr, c_int, c_void};
+use std::marker::PhantomData;
+
+/// True in the Rattle build, where code entered from Python runs on a borrowed Rattle stack.
+pub const BORROWED_STACK: bool = true; // @rattle
+// @shadow: pub const BORROWED_STACK: bool = false;
+
+/// Proof that the calling thread was given the GIL. Zero-sized, `Copy`, neither `Send` nor `Sync`, and
+/// without a lifetime: every trampoline makes one, and user code receives it as a parameter (`py: Python`)
+/// or takes it from an object (`object.py()`).
+#[derive(Clone, Copy)]
+pub struct Python {
+    not_send: PhantomData<*mut c_void>,
+}
+
+impl Python {
+    /// # Safety
+    /// The calling thread holds the GIL.
+    pub unsafe fn assume_gil_acquired() -> Python {
+        Python { not_send: PhantomData }
+    }
+
+    /// `None`, as a new reference.
+    pub fn none(self) -> PyObject {
+        consts::get(consts::NONE)
+    }
+
+    pub fn not_implemented(self) -> PyObject {
+        consts::get(consts::NOT_IMPLEMENTED)
+    }
+
+    pub fn ellipsis(self) -> PyObject {
+        consts::get(consts::ELLIPSIS)
+    }
+
+    pub fn bool(self, value: bool) -> PyObject {
+        consts::get(if value { consts::TRUE } else { consts::FALSE })
+    }
+
+    /// Runs `work` with the GIL released. The closure and its result must be `Send`, which no Python
+    /// object, token, buffer or error is; it should capture locals only (not fields through `self`).
+    pub fn allow_threads<R: Send, F: FnOnce() -> R + Send>(self, work: F) -> R {
+        let mut own_exit: c_int = 0;
+        // SAFETY: the token says this thread holds the GIL, and the call below gives it back to this thread.
+        let state = unsafe { ffi::pytl_save_thread(&raw mut own_exit) };
+        let result = work();
+        // SAFETY: `state` and `own_exit` are what the matching save produced on this thread.
+        unsafe { ffi::pytl_restore_thread(state, own_exit) };
+        result
+    }
+
+    /// Runs pending signal handlers. A loop that keeps the GIL for long calls this now and then, so that
+    /// Ctrl-C works; the error is the handler's exception (`KeyboardInterrupt`).
+    pub fn check_signals(self) -> PyResult<()> {
+        // SAFETY: the GIL is held.
+        if unsafe { ffi::PyErr_CheckSignals() } < 0 { Err(PyErr::fetch(self)) } else { Ok(()) }
+    }
+
+    /// `import name`.
+    pub fn import(self, name: &CStr) -> PyResult<PyObject> {
+        // SAFETY: the GIL is held and `name` is NUL-terminated.
+        unsafe { PyObject::from_owned_ptr_or_err(self, ffi::PyImport_ImportModule(name.as_ptr())) }
+    }
+
+    /// True once the interpreter has begun to shut down.
+    pub fn is_finalizing(self) -> bool {
+        ffi::pytl_is_finalizing() != 0
+    }
+}
+
+/// `None`, `True`, `False`, `NotImplemented` and `Ellipsis`, cached so that naming one costs no C call.
+pub mod consts {
+    use crate::ffi;
+    use crate::object::PyObject;
+    use std::ffi::c_int;
+    use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    pub const NONE: usize = 0;
+    pub const TRUE: usize = 1;
+    pub const FALSE: usize = 2;
+    pub const NOT_IMPLEMENTED: usize = 3;
+    pub const ELLIPSIS: usize = 4;
+
+    // The singletons live as long as the interpreter, so the cells never own a reference.
+    static CACHE: [AtomicPtr<ffi::PyObject>; 5] = [
+        AtomicPtr::new(null_mut()),
+        AtomicPtr::new(null_mut()),
+        AtomicPtr::new(null_mut()),
+        AtomicPtr::new(null_mut()),
+        AtomicPtr::new(null_mut()),
+    ];
+
+    /// The singleton as a borrowed pointer; null only if `which` is not one of the constants above.
+    pub fn ptr(which: usize) -> *mut ffi::PyObject {
+        let Some(cell) = CACHE.get(which) else { return null_mut() };
+        let cached = cell.load(Ordering::Relaxed);
+        if !cached.is_null() {
+            return cached;
+        }
+        // SAFETY: a plain C function; `which` is below 5 here.
+        let fresh = unsafe { ffi::pytl_const(which as c_int) };
+        cell.store(fresh, Ordering::Relaxed);
+        fresh
+    }
+
+    /// The singleton as a new reference (`None` if `which` is not one of the constants above).
+    pub fn get(which: usize) -> PyObject {
+        let pointer = ptr(if which <= ELLIPSIS { which } else { NONE });
+        // SAFETY: the shim returns the live singleton for every index up to ELLIPSIS.
+        unsafe { PyObject::from_borrowed_ptr(pointer) }
+    }
+}

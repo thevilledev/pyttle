@@ -1,0 +1,142 @@
+// lint-case: profile=base
+//! Idioms that must not be mistaken for recursion or panics.
+
+pub struct Point {
+    x: f64,
+    y: f64,
+    empty: bool,
+}
+
+pub struct Path {
+    points: Vec<Point>,
+}
+
+pub struct Collection {
+    parts: Vec<Shape>,
+    empty: bool,
+}
+
+pub enum Shape {
+    Point(Point),
+    Path(Path),
+    Collection(Collection),
+}
+
+impl Point {
+    pub fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    pub fn x(&self) -> f64 {
+        self.x
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+    }
+}
+
+impl Path {
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.points.iter().all(|p| p.is_finite())
+    }
+
+    pub fn num_points(&self) -> usize {
+        self.points.len()
+    }
+}
+
+impl Collection {
+    pub fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    pub fn parts(&self) -> &[Shape] {
+        &self.parts
+    }
+}
+
+impl Shape {
+    /// Enum dispatch to methods of the same name on the payload types.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Shape::Point(g) => g.is_empty(),
+            Shape::Path(g) => g.is_empty(),
+            Shape::Collection(g) => g.is_empty(),
+        }
+    }
+
+    pub fn as_point(&self) -> Option<&Point> {
+        match self {
+            Self::Point(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn x(&self) -> Option<f64> {
+        self.as_point().map(|p| p.x())
+    }
+
+    pub fn num_points(&self) -> usize {
+        let mut total = 0;
+        let mut stack: Vec<&Shape> = vec![self];
+        while let Some(g) = stack.pop() {
+            match g {
+                Shape::Point(_) => total += 1,
+                Shape::Path(l) => total += l.num_points(),
+                Shape::Collection(c) => {
+                    for part in c.parts().iter() {
+                        stack.push(part);
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    pub fn is_finite(&self) -> bool {
+        let mut stack: Vec<&Shape> = vec![self];
+        while let Some(g) = stack.pop() {
+            let finite = match g {
+                Shape::Point(p) => p.is_finite(),
+                Shape::Path(l) => l.is_finite(),
+                Shape::Collection(c) => {
+                    stack.extend(c.parts().iter());
+                    true
+                }
+            };
+            if !finite {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub fn sorted_keys(values: &[f64]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[a].total_cmp(&values[b]).then(a.cmp(&b)));
+    order
+}
+
+#[cfg(test)]
+mod t {
+    use super::*;
+
+    fn deep(n: u32) -> u32 {
+        if n == 0 { 0 } else { deep(n - 1) + 1 }
+    }
+
+    #[test]
+    fn values() {
+        assert_eq!(deep(3), 3);
+        let v = vec![2.0, 1.0];
+        assert_eq!(sorted_keys(&v).first().copied().unwrap(), 1);
+        let mut w = v.clone();
+        w.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+}

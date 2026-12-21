@@ -1,0 +1,40 @@
+// lint-case: profile=binding kind=pyext
+//! Binding crates may use unsafe, each block with a reason.
+
+use std::ffi::c_void;
+
+unsafe extern "C" {
+    fn pyshim_create() -> *mut c_void;
+    static PyExc_TypeError: *mut c_void; //~ forbidden
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyInit_demo() -> *mut c_void {
+    unsafe { pyshim_create() } //~ safety-comment
+}
+
+pub fn documented() -> *mut c_void {
+    // SAFETY: the shim only builds a module object; the caller holds the GIL.
+    unsafe { pyshim_create() }
+}
+
+/// Safety: every block below reads memory that the caller keeps alive.
+pub fn covered_by_function_comment(a: *const u8, b: *const u8) -> u8 {
+    let x = unsafe { *a };
+    let y = unsafe { *b };
+    x ^ y
+}
+
+pub fn unrelated_comment() -> *mut c_void {
+    // build the module
+    unsafe { pyshim_create() } //~ safety-comment
+}
+
+pub struct Handle(*mut c_void);
+
+unsafe impl Send for Handle {} //~ safety-comment
+
+pub fn borrowed(h: &Handle) -> u8 {
+    let byte = unsafe { *(h.0 as *const u8) }; // SAFETY: the handle points at a live buffer while borrowed
+    byte
+}

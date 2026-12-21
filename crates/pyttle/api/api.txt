@@ -1,0 +1,137 @@
+# The C-API import list of pyttle: stable-ABI functions of CPython 3.11 only, one per line.
+# tools/pyapi_gen.py turns it into crates/pyttle_ffi/src/api.rt (`rt`) and checks every signature (`check`).
+# group | C return | name | C params | Rattle params | Rattle return | notes
+rc|void|Py_IncRef|PyObject *o|o: *mut PyObject||NULL-safe
+rc|void|Py_DecRef|PyObject *o|o: *mut PyObject||NULL-safe
+err|void|PyErr_SetString|PyObject *type, const char *message|ty: *mut PyObject, message: *const c_char||
+err|void|PyErr_SetObject|PyObject *type, PyObject *value|ty: *mut PyObject, value: *mut PyObject||
+err|void|PyErr_SetNone|PyObject *type|ty: *mut PyObject||
+err|PyObject *|PyErr_Occurred|void||*mut PyObject|borrowed
+err|void|PyErr_Clear|void|||
+err|void|PyErr_Fetch|PyObject **ptype, PyObject **pvalue, PyObject **ptraceback|ptype: *mut *mut PyObject, pvalue: *mut *mut PyObject, ptraceback: *mut *mut PyObject||deprecated 3.12, still stable ABI
+err|void|PyErr_Restore|PyObject *type, PyObject *value, PyObject *traceback|ty: *mut PyObject, value: *mut PyObject, traceback: *mut PyObject||steals 3 refs
+err|void|PyErr_NormalizeException|PyObject **ptype, PyObject **pvalue, PyObject **ptraceback|ptype: *mut *mut PyObject, pvalue: *mut *mut PyObject, ptraceback: *mut *mut PyObject||
+err|int|PyErr_ExceptionMatches|PyObject *exc|exc: *mut PyObject|c_int|
+err|int|PyErr_GivenExceptionMatches|PyObject *given, PyObject *exc|given: *mut PyObject, exc: *mut PyObject|c_int|
+err|PyObject *|PyErr_NewExceptionWithDoc|const char *name, const char *doc, PyObject *base, PyObject *dict|name: *const c_char, doc: *const c_char, base: *mut PyObject, dict: *mut PyObject|*mut PyObject|new ref
+err|PyObject *|PyErr_NoMemory|void||*mut PyObject|always NULL
+err|void|PyErr_WriteUnraisable|PyObject *obj|obj: *mut PyObject||
+err|int|PyErr_CheckSignals|void||c_int|
+err|int|PyErr_WarnEx|PyObject *category, const char *message, Py_ssize_t stack_level|category: *mut PyObject, message: *const c_char, stack_level: isize|c_int|
+err|int|PyException_SetTraceback|PyObject *exc, PyObject *tb|exc: *mut PyObject, tb: *mut PyObject|c_int|
+err|void|PyException_SetCause|PyObject *exc, PyObject *cause|exc: *mut PyObject, cause: *mut PyObject||steals cause
+num|PyObject *|PyLong_FromLongLong|long long v|v: i64|*mut PyObject|
+num|PyObject *|PyLong_FromUnsignedLongLong|unsigned long long v|v: u64|*mut PyObject|
+num|PyObject *|PyLong_FromSsize_t|Py_ssize_t v|v: isize|*mut PyObject|
+num|long long|PyLong_AsLongLong|PyObject *o|o: *mut PyObject|i64|-1 + error
+num|long|PyLong_AsLong|PyObject *o|o: *mut PyObject|c_long|-1 + error
+num|unsigned long long|PyLong_AsUnsignedLongLong|PyObject *o|o: *mut PyObject|u64|(u64)-1 + error
+num|Py_ssize_t|PyLong_AsSsize_t|PyObject *o|o: *mut PyObject|isize|
+num|PyObject *|PyNumber_Index|PyObject *o|o: *mut PyObject|*mut PyObject|new ref
+num|PyObject *|PyNumber_Long|PyObject *o|o: *mut PyObject|*mut PyObject|new ref
+num|PyObject *|PyNumber_Float|PyObject *o|o: *mut PyObject|*mut PyObject|new ref
+num|PyObject *|PyFloat_FromDouble|double v|v: f64|*mut PyObject|
+num|double|PyFloat_AsDouble|PyObject *o|o: *mut PyObject|f64|-1.0 + error
+num|PyObject *|PyBool_FromLong|long v|v: c_long|*mut PyObject|
+num|int|PyObject_IsTrue|PyObject *o|o: *mut PyObject|c_int|
+str|PyObject *|PyUnicode_FromStringAndSize|const char *u, Py_ssize_t size|u: *const c_char, size: isize|*mut PyObject|UTF-8 in
+str|const char *|PyUnicode_AsUTF8AndSize|PyObject *unicode, Py_ssize_t *size|unicode: *mut PyObject, size: *mut isize|*const c_char|stable ABI since 3.10; buffer owned by the str
+str|PyObject *|PyUnicode_AsEncodedString|PyObject *unicode, const char *encoding, const char *errors|unicode: *mut PyObject, encoding: *const c_char, errors: *const c_char|*mut PyObject|
+str|PyObject *|PyUnicode_DecodeUTF8|const char *s, Py_ssize_t size, const char *errors|s: *const c_char, size: isize, errors: *const c_char|*mut PyObject|
+str|PyObject *|PyUnicode_InternFromString|const char *u|u: *const c_char|*mut PyObject|
+str|PyObject *|PyUnicode_EncodeFSDefault|PyObject *unicode|unicode: *mut PyObject|*mut PyObject|bytes
+str|PyObject *|PyUnicode_DecodeFSDefaultAndSize|const char *s, Py_ssize_t size|s: *const c_char, size: isize|*mut PyObject|
+str|PyObject *|PyOS_FSPath|PyObject *path|path: *mut PyObject|*mut PyObject|str or bytes
+str|PyObject *|PyBytes_FromStringAndSize|const char *v, Py_ssize_t len|v: *const c_char, len: isize|*mut PyObject|v may be NULL (uninitialized)
+str|int|PyBytes_AsStringAndSize|PyObject *obj, char **buffer, Py_ssize_t *length|obj: *mut PyObject, buffer: *mut *mut c_char, length: *mut isize|c_int|
+str|PyObject *|PyByteArray_FromStringAndSize|const char *string, Py_ssize_t len|string: *const c_char, len: isize|*mut PyObject|
+str|char *|PyByteArray_AsString|PyObject *bytearray|bytearray: *mut PyObject|*mut c_char|
+str|Py_ssize_t|PyByteArray_Size|PyObject *bytearray|bytearray: *mut PyObject|isize|
+seq|PyObject *|PyTuple_New|Py_ssize_t len|len: isize|*mut PyObject|
+seq|int|PyTuple_SetItem|PyObject *p, Py_ssize_t pos, PyObject *o|p: *mut PyObject, pos: isize, o: *mut PyObject|c_int|steals o
+seq|PyObject *|PyTuple_GetItem|PyObject *p, Py_ssize_t pos|p: *mut PyObject, pos: isize|*mut PyObject|borrowed
+seq|Py_ssize_t|PyTuple_Size|PyObject *p|p: *mut PyObject|isize|
+seq|PyObject *|PyList_New|Py_ssize_t len|len: isize|*mut PyObject|
+seq|int|PyList_SetItem|PyObject *list, Py_ssize_t index, PyObject *item|list: *mut PyObject, index: isize, item: *mut PyObject|c_int|steals item
+seq|PyObject *|PyList_GetItem|PyObject *list, Py_ssize_t index|list: *mut PyObject, index: isize|*mut PyObject|borrowed
+seq|int|PyList_Append|PyObject *list, PyObject *item|list: *mut PyObject, item: *mut PyObject|c_int|
+seq|Py_ssize_t|PyList_Size|PyObject *list|list: *mut PyObject|isize|
+seq|PyObject *|PyList_AsTuple|PyObject *list|list: *mut PyObject|*mut PyObject|
+seq|PyObject *|PyDict_New|void||*mut PyObject|
+seq|int|PyDict_SetItem|PyObject *p, PyObject *key, PyObject *val|p: *mut PyObject, key: *mut PyObject, val: *mut PyObject|c_int|
+seq|int|PyDict_SetItemString|PyObject *p, const char *key, PyObject *val|p: *mut PyObject, key: *const c_char, val: *mut PyObject|c_int|
+seq|PyObject *|PyDict_GetItemWithError|PyObject *p, PyObject *key|p: *mut PyObject, key: *mut PyObject|*mut PyObject|borrowed; NULL without error = missing
+seq|int|PyDict_DelItem|PyObject *p, PyObject *key|p: *mut PyObject, key: *mut PyObject|c_int|
+seq|int|PyDict_Next|PyObject *p, Py_ssize_t *ppos, PyObject **pkey, PyObject **pvalue|p: *mut PyObject, ppos: *mut isize, pkey: *mut *mut PyObject, pvalue: *mut *mut PyObject|c_int|borrowed
+seq|Py_ssize_t|PyDict_Size|PyObject *p|p: *mut PyObject|isize|
+seq|int|PyDict_Contains|PyObject *p, PyObject *key|p: *mut PyObject, key: *mut PyObject|c_int|
+seq|int|PySequence_Check|PyObject *o|o: *mut PyObject|c_int|
+seq|Py_ssize_t|PySequence_Size|PyObject *o|o: *mut PyObject|isize|
+seq|PyObject *|PySequence_GetItem|PyObject *o, Py_ssize_t i|o: *mut PyObject, i: isize|*mut PyObject|new ref
+seq|PyObject *|PySequence_Tuple|PyObject *o|o: *mut PyObject|*mut PyObject|new ref
+seq|PyObject *|PySequence_List|PyObject *o|o: *mut PyObject|*mut PyObject|new ref
+seq|int|PySequence_Contains|PyObject *o, PyObject *value|o: *mut PyObject, value: *mut PyObject|c_int|
+seq|PyObject *|PyObject_GetIter|PyObject *o|o: *mut PyObject|*mut PyObject|
+seq|PyObject *|PyIter_Next|PyObject *o|o: *mut PyObject|*mut PyObject|NULL without error = exhausted
+seq|int|PySlice_Unpack|PyObject *slice, Py_ssize_t *start, Py_ssize_t *stop, Py_ssize_t *step|slice: *mut PyObject, start: *mut isize, stop: *mut isize, step: *mut isize|c_int|
+seq|Py_ssize_t|PySlice_AdjustIndices|Py_ssize_t length, Py_ssize_t *start, Py_ssize_t *stop, Py_ssize_t step|length: isize, start: *mut isize, stop: *mut isize, step: isize|isize|
+seq|PyObject *|PySlice_New|PyObject *start, PyObject *stop, PyObject *step|start: *mut PyObject, stop: *mut PyObject, step: *mut PyObject|*mut PyObject|NULL arguments mean None
+seq|PyObject *|PySet_New|PyObject *iterable|iterable: *mut PyObject|*mut PyObject|iterable may be NULL (empty set)
+seq|PyObject *|PyFrozenSet_New|PyObject *iterable|iterable: *mut PyObject|*mut PyObject|iterable may be NULL
+seq|int|PySet_Add|PyObject *set, PyObject *key|set: *mut PyObject, key: *mut PyObject|c_int|
+seq|int|PySet_Discard|PyObject *set, PyObject *key|set: *mut PyObject, key: *mut PyObject|c_int|1 found, 0 not found, -1 error
+seq|int|PySet_Contains|PyObject *anyset, PyObject *key|anyset: *mut PyObject, key: *mut PyObject|c_int|
+seq|Py_ssize_t|PySet_Size|PyObject *anyset|anyset: *mut PyObject|isize|
+obj|PyObject *|PyObject_GetAttr|PyObject *o, PyObject *attr_name|o: *mut PyObject, attr_name: *mut PyObject|*mut PyObject|
+obj|PyObject *|PyObject_GetAttrString|PyObject *o, const char *attr_name|o: *mut PyObject, attr_name: *const c_char|*mut PyObject|
+obj|int|PyObject_SetAttr|PyObject *o, PyObject *attr_name, PyObject *v|o: *mut PyObject, attr_name: *mut PyObject, v: *mut PyObject|c_int|
+obj|int|PyObject_SetAttrString|PyObject *o, const char *attr_name, PyObject *v|o: *mut PyObject, attr_name: *const c_char, v: *mut PyObject|c_int|
+obj|PyObject *|PyObject_GenericGetAttr|PyObject *o, PyObject *name|o: *mut PyObject, name: *mut PyObject|*mut PyObject|called, never stored in a slot
+obj|int|PyObject_GenericSetAttr|PyObject *o, PyObject *name, PyObject *value|o: *mut PyObject, name: *mut PyObject, value: *mut PyObject|c_int|called, never stored in a slot
+obj|PyObject *|PyObject_GenericGetDict|PyObject *o, void *context|o: *mut PyObject, context: *mut c_void|*mut PyObject|called by the __dict__ getter of classes with `dict`
+obj|int|PyObject_GenericSetDict|PyObject *o, PyObject *value, void *context|o: *mut PyObject, value: *mut PyObject, context: *mut c_void|c_int|called by the __dict__ setter
+obj|PyObject *|PyObject_Call|PyObject *callable, PyObject *args, PyObject *kwargs|callable: *mut PyObject, args: *mut PyObject, kwargs: *mut PyObject|*mut PyObject|args must be a tuple
+obj|PyObject *|PyObject_CallNoArgs|PyObject *func|func: *mut PyObject|*mut PyObject|stable ABI since 3.10
+obj|PyObject *|PyObject_CallObject|PyObject *callable, PyObject *args|callable: *mut PyObject, args: *mut PyObject|*mut PyObject|
+obj|int|PyCallable_Check|PyObject *o|o: *mut PyObject|c_int|
+obj|PyObject *|PyObject_Repr|PyObject *o|o: *mut PyObject|*mut PyObject|
+obj|PyObject *|PyObject_Str|PyObject *o|o: *mut PyObject|*mut PyObject|
+obj|Py_hash_t|PyObject_Hash|PyObject *o|o: *mut PyObject|isize|
+obj|PyObject *|PyObject_RichCompare|PyObject *o1, PyObject *o2, int opid|o1: *mut PyObject, o2: *mut PyObject, opid: c_int|*mut PyObject|
+obj|int|PyObject_RichCompareBool|PyObject *o1, PyObject *o2, int opid|o1: *mut PyObject, o2: *mut PyObject, opid: c_int|c_int|
+obj|int|PyObject_IsInstance|PyObject *inst, PyObject *cls|inst: *mut PyObject, cls: *mut PyObject|c_int|
+obj|int|PyObject_IsSubclass|PyObject *derived, PyObject *cls|derived: *mut PyObject, cls: *mut PyObject|c_int|
+obj|PyObject *|PyObject_GetItem|PyObject *o, PyObject *key|o: *mut PyObject, key: *mut PyObject|*mut PyObject|
+obj|int|PyObject_SetItem|PyObject *o, PyObject *key, PyObject *v|o: *mut PyObject, key: *mut PyObject, v: *mut PyObject|c_int|
+obj|Py_ssize_t|PyObject_Size|PyObject *o|o: *mut PyObject|isize|
+obj|PyObject *|PyObject_Type|PyObject *o|o: *mut PyObject|*mut PyObject|new ref
+type|int|PyType_IsSubtype|PyTypeObject *a, PyTypeObject *b|a: *mut PyTypeObject, b: *mut PyTypeObject|c_int|
+type|unsigned long|PyType_GetFlags|PyTypeObject *type|ty: *mut PyTypeObject|c_ulong|
+type|PyObject *|PyType_FromSpecWithBases|PyType_Spec *spec, PyObject *bases|spec: *mut PyType_Spec, bases: *mut PyObject|*mut PyObject|new ref
+type|PyObject *|PyType_GenericAlloc|PyTypeObject *type, Py_ssize_t nitems|ty: *mut PyTypeObject, nitems: isize|*mut PyObject|called, never stored in a slot
+type|void *|PyType_GetSlot|PyTypeObject *type, int slot|ty: *mut PyTypeObject, slot: c_int|*mut c_void|a C function pointer as void *; never called or compared in Rattle
+type|PyObject *|PyType_GetName|PyTypeObject *type|ty: *mut PyTypeObject|*mut PyObject|stable ABI since 3.11
+type|PyObject *|PyType_GetQualName|PyTypeObject *type|ty: *mut PyTypeObject|*mut PyObject|stable ABI since 3.11
+type|void|PyObject_ClearWeakRefs|PyObject *o|o: *mut PyObject||
+type|void|PyObject_GC_UnTrack|void *op|op: *mut c_void||tp_dealloc of a class with `dict` (a GC type) untracks first
+mod|PyObject *|PyModule_Create2|PyModuleDef *def, int module_api_version|def: *mut PyModuleDef, module_api_version: c_int|*mut PyObject|PyModuleDef built by the shim
+mod|int|PyModule_AddObjectRef|PyObject *module, const char *name, PyObject *value|module: *mut PyObject, name: *const c_char, value: *mut PyObject|c_int|stable ABI since 3.10; does not steal
+mod|PyObject *|PyModule_GetDict|PyObject *module|module: *mut PyObject|*mut PyObject|borrowed
+mod|PyObject *|PyImport_ImportModule|const char *name|name: *const c_char|*mut PyObject|
+mod|PyObject *|PyImport_Import|PyObject *name|name: *mut PyObject|*mut PyObject|
+mod|PyObject *|PyCFunction_NewEx|PyMethodDef *ml, PyObject *self, PyObject *module|ml: *mut PyMethodDef, slf: *mut PyObject, module: *mut PyObject|*mut PyObject|
+mod|PyObject *|PyCMethod_New|PyMethodDef *ml, PyObject *self, PyObject *module, PyTypeObject *cls|ml: *mut PyMethodDef, slf: *mut PyObject, module: *mut PyObject, cls: *mut PyTypeObject|*mut PyObject|new; stable ABI since 3.9
+buf|int|PyObject_GetBuffer|PyObject *exporter, Py_buffer *view, int flags|exporter: *mut PyObject, view: *mut Py_buffer, flags: c_int|c_int|limited API since 3.11
+buf|void|PyBuffer_Release|Py_buffer *view|view: *mut Py_buffer||limited API since 3.11
+buf|int|PyBuffer_IsContiguous|const Py_buffer *view, char fort|view: *const Py_buffer, fort: c_char|c_int|limited API since 3.11
+buf|int|PyBuffer_FillInfo|Py_buffer *view, PyObject *exporter, void *buf, Py_ssize_t len, int readonly, int flags|view: *mut Py_buffer, exporter: *mut PyObject, buf: *mut c_void, len: isize, readonly: c_int, flags: c_int|c_int|limited API since 3.11
+buf|PyObject *|PyMemoryView_FromObject|PyObject *obj|obj: *mut PyObject|*mut PyObject|
+buf|PyObject *|PyMemoryView_FromMemory|char *mem, Py_ssize_t size, int flags|mem: *mut c_char, size: isize, flags: c_int|*mut PyObject|
+gil|PyThreadState *|PyEval_SaveThread|void||*mut PyThreadState|
+gil|void|PyEval_RestoreThread|PyThreadState *tstate|tstate: *mut PyThreadState||
+gil|PyGILState_STATE|PyGILState_Ensure|void||c_int|enum passed as int
+gil|void|PyGILState_Release|PyGILState_STATE state|state: c_int||
+gil|int|Py_IsInitialized|void||c_int|
+gil|unsigned long|PyThread_get_thread_ident|void||c_ulong|signal checks run only on the main thread
+cap|PyObject *|PyCapsule_New|void *pointer, const char *name, PyCapsule_Destructor destructor|pointer: *mut c_void, name: *const c_char, destructor: *mut c_void|*mut PyObject|destructor passed as NULL or a pytl_fn_* result
+cap|void *|PyCapsule_GetPointer|PyObject *capsule, const char *name|capsule: *mut PyObject, name: *const c_char|*mut c_void|

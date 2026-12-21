@@ -1,0 +1,40 @@
+# Manifest of the tools self-test workspace (tests/tools/conftest.py copies it to build/tmp/tools_selftest).
+# fxghost is listed without a directory on purpose: every tool must treat it as an empty library.
+
+[crates.fxlib]
+path = "crates/fxlib"
+deps = []
+
+[crates.fxghost]
+path = "crates/fxghost"
+deps = ["fxlib"]
+
+[crates.fxbin]
+path = "crates/fxbin"
+deps = ["fxlib", "fxghost"]
+kind = "bin"
+
+[crates.fx]
+path = "crates/fx"
+deps = ["fxlib"]
+kind = "pyext"
+csrc = ["crates/fx/csrc/fxshim.c"]
+modules = ["fx"]
+stack = 16777216
+foreign_stack = 4194304
+
+# Imports a function outside the limited API from a C file without the Py_LIMITED_API line.
+[crates.fxbad]
+path = "crates/fxbad"
+deps = []
+kind = "pyext"
+csrc = ["crates/fxbad/csrc/bad.c"]
+modules = ["fxbad"]
+
+# No sources: the output is named after modules[0]; no stack keys, so the defaults apply.
+[crates.fxalias]
+path = "crates/fxalias"
+deps = ["fxghost"]
+kind = "pyext"
+csrc = ["crates/fx/csrc/fxshim.c"]
+modules = ["_fxa", "_fxb"]

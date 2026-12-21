@@ -1,0 +1,224 @@
+//! `ClassSpec`: what a class is made of, collected before its type is created.
+//!
+//! Function pointers are stored through typed parameters (`set_repr(self::__repr__)`) and turned into
+//! C-callable addresses by the shim's identity imports. A bad name or a refused special method is recorded in
+//! `error` and reported by `create_type`, so the builders themselves never fail.
+
+use crate::err::{Exc, PyErr};
+use crate::ffi;
+use crate::names;
+use std::ffi::{c_char, c_int, c_void};
+use std::ptr::null_mut;
+
+/// Special methods that a native class cannot take through the generic path: `__del__` is
+/// never called by the native `tp_dealloc`, `__new__`/`__init__` are `#[new]`'s, and the attribute hooks would
+/// replace attribute access for the whole type.
+const REFUSED: [&str; 6] = ["__del__", "__new__", "__init__", "__getattribute__", "__setattr__", "__delattr__"];
+/// Comparison methods; refused beside a native `__richcmp__`, which owns the same slot.
+pub(crate) const COMPARISONS: [&str; 6] = ["__eq__", "__ne__", "__lt__", "__le__", "__gt__", "__ge__"];
+
+/// A description of a class for `create_type`. The fields are public so that a binding crate can fill one by
+/// hand; `pyclass!` uses the builder methods.
+pub struct ClassSpec {
+    /// `"module.Name\0"`: `__module__` and `__name__` come from it.
+    pub name: &'static str,
+    /// The docstring, NUL-terminated (cleaned as `names::doc` says); `"\0"` for none.
+    pub doc: &'static str,
+    /// Python code may subclass it (`Py_TPFLAGS_BASETYPE`).
+    pub subclass: bool,
+    /// Instances can be weakly referenced (the weak list at offset 32).
+    pub weakref: bool,
+    /// Instances have a `__dict__` (at offset 40).
+    pub dict: bool,
+    /// A mutable class: its value is reached only through `class::borrow` / `borrow_mut`, which count
+    /// themselves in the borrow flag at offset 24, so `&mut self` methods never alias another borrow.
+    pub mutable: bool,
+    /// `Py_TPFLAGS_IMMUTABLETYPE`: class attributes cannot be assigned. Special methods then need native
+    /// slots, since the generic path assigns them on the finished type.
+    pub immutable: bool,
+    pub dealloc: ffi::destructor,
+    pub new: Option<ffi::newfunc>,
+    pub repr: Option<ffi::unaryfunc>,
+    pub str: Option<ffi::unaryfunc>,
+    pub hash: Option<ffi::hashfunc>,
+    pub richcmp: Option<ffi::richcmpfunc>,
+    pub getbuffer: Option<ffi::getbufferproc>,
+    pub releasebuffer: Option<ffi::releasebufferproc>,
+    /// Method definitions without the terminator; flags include `METH_FASTCALL | METH_KEYWORDS`.
+    pub methods: Vec<ffi::PyMethodDef>,
+    /// Properties without the terminator.
+    pub getset: Vec<ffi::PyGetSetDef>,
+    /// Extra members (e.g. `{"_ptr", Py_T_PYSSIZET, 16, Py_READONLY}`), without the terminator.
+    pub members: Vec<ffi::PyMemberDef>,
+    /// Extra slots, appended as given; pointers come from `ffi::fn_*`.
+    pub slots: Vec<ffi::PyType_Slot>,
+    /// `Py_tp_base`: a type object that the caller keeps alive and whose instances share this layout.
+    pub base: Option<*mut ffi::PyTypeObject>,
+    /// Names of methods that fill a slot of the type and are assigned again once it exists.
+    pub dunders: Vec<*const c_char>,
+    /// The first problem a builder found; `create_type` reports it.
+    pub error: Option<PyErr>,
+}
+
+impl ClassSpec {
+    pub fn new(name: &'static str, doc: &'static str, dealloc: ffi::destructor) -> ClassSpec {
+        ClassSpec {
+            name,
+            doc,
+            subclass: false,
+            weakref: false,
+            dict: false,
+            mutable: false,
+            immutable: false,
+            dealloc,
+            new: None,
+            repr: None,
+            str: None,
+            hash: None,
+            richcmp: None,
+            getbuffer: None,
+            releasebuffer: None,
+            methods: Vec::new(),
+            getset: Vec::new(),
+            members: Vec::new(),
+            slots: Vec::new(),
+            base: None,
+            dunders: Vec::new(),
+            error: None,
+        }
+    }
+
+    /// A method. `flags` adds to `METH_FASTCALL | METH_KEYWORDS` (`METH_STATIC`, `METH_CLASS`).
+    pub fn method(&mut self, name: &'static str, doc: &'static str, flags: c_int, function: ffi::PyCFunctionFastKw) {
+        let name = names::python_name(name);
+        let bare = names::without_nul(name);
+        if REFUSED.contains(&bare) {
+            self.refuse(format!("pyttle: method name '{}' is not supported on a native class", bare));
+            return;
+        }
+        let (c_name, c_doc) = match (names::checked(name), names::doc(doc)) {
+            (Ok(c_name), Ok(c_doc)) => (c_name, c_doc),
+            (Err(error), _) | (_, Err(error)) => {
+                self.record(error);
+                return;
+            }
+        };
+        self.methods.push(ffi::PyMethodDef {
+            ml_name: c_name,
+            ml_meth: ffi::fn_fastkw(function),
+            ml_flags: ffi::METH_FASTCALL | ffi::METH_KEYWORDS | flags,
+            ml_doc: c_doc,
+        });
+        if names::is_slot_dunder(bare) {
+            self.dunders.push(c_name);
+        }
+    }
+
+    /// A read-only property.
+    pub fn getter(&mut self, name: &'static str, doc: &'static str, function: ffi::getter) {
+        let name = names::python_name(name);
+        let (c_name, c_doc) = match (names::checked(name), names::doc(doc)) {
+            (Ok(c_name), Ok(c_doc)) => (c_name, c_doc),
+            (Err(error), _) | (_, Err(error)) => {
+                self.record(error);
+                return;
+            }
+        };
+        let address = ffi::fn_getter(function);
+        if let Some(entry) = self.getset.iter_mut().find(|entry| names::c_text_equals(entry.name, names::without_nul(name))) {
+            // A setter of that name came first; its doc stays unless the getter has one.
+            entry.get = address;
+            if !c_doc.is_null() {
+                entry.doc = c_doc;
+            }
+            return;
+        }
+        self.getset.push(ffi::PyGetSetDef { name: c_name, get: address, set: null_mut(), doc: c_doc, closure: null_mut() });
+    }
+
+    /// The setter of property `name` with any `set_` prefix removed; joins the getter of that name if there is
+    /// one. CPython raises `AttributeError` for a property without a setter.
+    pub fn setter(&mut self, name: &'static str, function: ffi::setter) {
+        self.setter_doc(name, "\0", function);
+    }
+
+    /// `setter` with a docstring: the property's doc when there is no getter, or the getter has none.
+    pub fn setter_doc(&mut self, name: &'static str, doc: &'static str, function: ffi::setter) {
+        let bare = names::python_name(names::without_nul(name));
+        let property = bare.strip_prefix("set_").unwrap_or(bare);
+        let address = ffi::fn_setter(function);
+        let c_doc = match names::doc(doc) {
+            Ok(c_doc) => c_doc,
+            Err(error) => {
+                self.record(error);
+                return;
+            }
+        };
+        for entry in self.getset.iter_mut() {
+            if names::c_text_equals(entry.name, property) {
+                entry.set = address;
+                if entry.doc.is_null() {
+                    entry.doc = c_doc;
+                }
+                return;
+            }
+        }
+        match names::leaked_c_text(property) {
+            Ok(c_name) => self.getset.push(ffi::PyGetSetDef { name: c_name, get: null_mut(), set: address, doc: c_doc, closure: null_mut() }),
+            Err(error) => self.record(error),
+        }
+    }
+
+    /// A member at a fixed offset of the instance, e.g. the payload address at offset 16.
+    pub fn member(&mut self, name: &'static str, type_code: c_int, offset: isize, readonly: bool, doc: &'static str) {
+        let (c_name, c_doc) = match (names::checked(name), names::doc(doc)) {
+            (Ok(c_name), Ok(c_doc)) => (c_name, c_doc),
+            (Err(error), _) | (_, Err(error)) => {
+                self.record(error);
+                return;
+            }
+        };
+        let flags = if readonly { ffi::Py_READONLY } else { 0 };
+        self.members.push(ffi::PyMemberDef { name: c_name, type_code, offset, flags, doc: c_doc });
+    }
+
+    /// An extra slot; `pfunc` comes from one of the `ffi::fn_*` imports.
+    pub fn slot(&mut self, slot: c_int, pfunc: *mut c_void) {
+        self.slots.push(ffi::PyType_Slot { slot, pfunc });
+    }
+
+    pub fn set_new(&mut self, function: ffi::newfunc) {
+        self.new = Some(function);
+    }
+
+    pub fn set_repr(&mut self, function: ffi::unaryfunc) {
+        self.repr = Some(function);
+    }
+
+    pub fn set_str(&mut self, function: ffi::unaryfunc) {
+        self.str = Some(function);
+    }
+
+    pub fn set_hash(&mut self, function: ffi::hashfunc) {
+        self.hash = Some(function);
+    }
+
+    pub fn set_richcmp(&mut self, function: ffi::richcmpfunc) {
+        self.richcmp = Some(function);
+    }
+
+    pub fn set_buffer(&mut self, get: ffi::getbufferproc, release: ffi::releasebufferproc) {
+        self.getbuffer = Some(get);
+        self.releasebuffer = Some(release);
+    }
+
+    fn refuse(&mut self, message: String) {
+        self.record(PyErr::new(Exc::TypeError, message));
+    }
+
+    fn record(&mut self, error: PyErr) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        }
+    }
+}

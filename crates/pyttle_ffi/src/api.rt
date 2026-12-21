@@ -1,0 +1,155 @@
+// GENERATED from api/api.txt by tools/pyapi_gen.py rt. Do not edit: change api.txt and run it again.
+//
+// The 134 functions of CPython's stable ABI (3.11) that pyttle imports. Every one is a real
+// exported symbol: no macro, no variadic function, no data symbol.
+
+use super::{PyMethodDef, PyModuleDef, PyObject, PyThreadState, PyTypeObject, PyType_Spec, Py_buffer};
+use std::ffi::{c_char, c_int, c_long, c_ulong, c_void};
+
+unsafe extern "C" {
+    // Reference counts
+    pub fn Py_IncRef(o: *mut PyObject);
+    pub fn Py_DecRef(o: *mut PyObject);
+    // Errors and warnings
+    pub fn PyErr_SetString(ty: *mut PyObject, message: *const c_char);
+    pub fn PyErr_SetObject(ty: *mut PyObject, value: *mut PyObject);
+    pub fn PyErr_SetNone(ty: *mut PyObject);
+    pub fn PyErr_Occurred() -> *mut PyObject;
+    pub fn PyErr_Clear();
+    pub fn PyErr_Fetch(ptype: *mut *mut PyObject, pvalue: *mut *mut PyObject, ptraceback: *mut *mut PyObject);
+    pub fn PyErr_Restore(ty: *mut PyObject, value: *mut PyObject, traceback: *mut PyObject);
+    pub fn PyErr_NormalizeException(ptype: *mut *mut PyObject, pvalue: *mut *mut PyObject, ptraceback: *mut *mut PyObject);
+    pub fn PyErr_ExceptionMatches(exc: *mut PyObject) -> c_int;
+    pub fn PyErr_GivenExceptionMatches(given: *mut PyObject, exc: *mut PyObject) -> c_int;
+    pub fn PyErr_NewExceptionWithDoc(name: *const c_char, doc: *const c_char, base: *mut PyObject, dict: *mut PyObject) -> *mut PyObject;
+    pub fn PyErr_NoMemory() -> *mut PyObject;
+    pub fn PyErr_WriteUnraisable(obj: *mut PyObject);
+    pub fn PyErr_CheckSignals() -> c_int;
+    pub fn PyErr_WarnEx(category: *mut PyObject, message: *const c_char, stack_level: isize) -> c_int;
+    pub fn PyException_SetTraceback(exc: *mut PyObject, tb: *mut PyObject) -> c_int;
+    pub fn PyException_SetCause(exc: *mut PyObject, cause: *mut PyObject);
+    // Numbers
+    pub fn PyLong_FromLongLong(v: i64) -> *mut PyObject;
+    pub fn PyLong_FromUnsignedLongLong(v: u64) -> *mut PyObject;
+    pub fn PyLong_FromSsize_t(v: isize) -> *mut PyObject;
+    pub fn PyLong_AsLongLong(o: *mut PyObject) -> i64;
+    pub fn PyLong_AsLong(o: *mut PyObject) -> c_long;
+    pub fn PyLong_AsUnsignedLongLong(o: *mut PyObject) -> u64;
+    pub fn PyLong_AsSsize_t(o: *mut PyObject) -> isize;
+    pub fn PyNumber_Index(o: *mut PyObject) -> *mut PyObject;
+    pub fn PyNumber_Long(o: *mut PyObject) -> *mut PyObject;
+    pub fn PyNumber_Float(o: *mut PyObject) -> *mut PyObject;
+    pub fn PyFloat_FromDouble(v: f64) -> *mut PyObject;
+    pub fn PyFloat_AsDouble(o: *mut PyObject) -> f64;
+    pub fn PyBool_FromLong(v: c_long) -> *mut PyObject;
+    pub fn PyObject_IsTrue(o: *mut PyObject) -> c_int;
+    // Text and bytes
+    pub fn PyUnicode_FromStringAndSize(u: *const c_char, size: isize) -> *mut PyObject;
+    pub fn PyUnicode_AsUTF8AndSize(unicode: *mut PyObject, size: *mut isize) -> *const c_char;
+    pub fn PyUnicode_AsEncodedString(unicode: *mut PyObject, encoding: *const c_char, errors: *const c_char) -> *mut PyObject;
+    pub fn PyUnicode_DecodeUTF8(s: *const c_char, size: isize, errors: *const c_char) -> *mut PyObject;
+    pub fn PyUnicode_InternFromString(u: *const c_char) -> *mut PyObject;
+    pub fn PyUnicode_EncodeFSDefault(unicode: *mut PyObject) -> *mut PyObject;
+    pub fn PyUnicode_DecodeFSDefaultAndSize(s: *const c_char, size: isize) -> *mut PyObject;
+    pub fn PyOS_FSPath(path: *mut PyObject) -> *mut PyObject;
+    pub fn PyBytes_FromStringAndSize(v: *const c_char, len: isize) -> *mut PyObject;
+    pub fn PyBytes_AsStringAndSize(obj: *mut PyObject, buffer: *mut *mut c_char, length: *mut isize) -> c_int;
+    pub fn PyByteArray_FromStringAndSize(string: *const c_char, len: isize) -> *mut PyObject;
+    pub fn PyByteArray_AsString(bytearray: *mut PyObject) -> *mut c_char;
+    pub fn PyByteArray_Size(bytearray: *mut PyObject) -> isize;
+    // Tuples, lists, dicts, sequences, iterators, slices
+    pub fn PyTuple_New(len: isize) -> *mut PyObject;
+    pub fn PyTuple_SetItem(p: *mut PyObject, pos: isize, o: *mut PyObject) -> c_int;
+    pub fn PyTuple_GetItem(p: *mut PyObject, pos: isize) -> *mut PyObject;
+    pub fn PyTuple_Size(p: *mut PyObject) -> isize;
+    pub fn PyList_New(len: isize) -> *mut PyObject;
+    pub fn PyList_SetItem(list: *mut PyObject, index: isize, item: *mut PyObject) -> c_int;
+    pub fn PyList_GetItem(list: *mut PyObject, index: isize) -> *mut PyObject;
+    pub fn PyList_Append(list: *mut PyObject, item: *mut PyObject) -> c_int;
+    pub fn PyList_Size(list: *mut PyObject) -> isize;
+    pub fn PyList_AsTuple(list: *mut PyObject) -> *mut PyObject;
+    pub fn PyDict_New() -> *mut PyObject;
+    pub fn PyDict_SetItem(p: *mut PyObject, key: *mut PyObject, val: *mut PyObject) -> c_int;
+    pub fn PyDict_SetItemString(p: *mut PyObject, key: *const c_char, val: *mut PyObject) -> c_int;
+    pub fn PyDict_GetItemWithError(p: *mut PyObject, key: *mut PyObject) -> *mut PyObject;
+    pub fn PyDict_DelItem(p: *mut PyObject, key: *mut PyObject) -> c_int;
+    pub fn PyDict_Next(p: *mut PyObject, ppos: *mut isize, pkey: *mut *mut PyObject, pvalue: *mut *mut PyObject) -> c_int;
+    pub fn PyDict_Size(p: *mut PyObject) -> isize;
+    pub fn PyDict_Contains(p: *mut PyObject, key: *mut PyObject) -> c_int;
+    pub fn PySequence_Check(o: *mut PyObject) -> c_int;
+    pub fn PySequence_Size(o: *mut PyObject) -> isize;
+    pub fn PySequence_GetItem(o: *mut PyObject, i: isize) -> *mut PyObject;
+    pub fn PySequence_Tuple(o: *mut PyObject) -> *mut PyObject;
+    pub fn PySequence_List(o: *mut PyObject) -> *mut PyObject;
+    pub fn PySequence_Contains(o: *mut PyObject, value: *mut PyObject) -> c_int;
+    pub fn PyObject_GetIter(o: *mut PyObject) -> *mut PyObject;
+    pub fn PyIter_Next(o: *mut PyObject) -> *mut PyObject;
+    pub fn PySlice_Unpack(slice: *mut PyObject, start: *mut isize, stop: *mut isize, step: *mut isize) -> c_int;
+    pub fn PySlice_AdjustIndices(length: isize, start: *mut isize, stop: *mut isize, step: isize) -> isize;
+    pub fn PySlice_New(start: *mut PyObject, stop: *mut PyObject, step: *mut PyObject) -> *mut PyObject;
+    pub fn PySet_New(iterable: *mut PyObject) -> *mut PyObject;
+    pub fn PyFrozenSet_New(iterable: *mut PyObject) -> *mut PyObject;
+    pub fn PySet_Add(set: *mut PyObject, key: *mut PyObject) -> c_int;
+    pub fn PySet_Discard(set: *mut PyObject, key: *mut PyObject) -> c_int;
+    pub fn PySet_Contains(anyset: *mut PyObject, key: *mut PyObject) -> c_int;
+    pub fn PySet_Size(anyset: *mut PyObject) -> isize;
+    // Object protocol
+    pub fn PyObject_GetAttr(o: *mut PyObject, attr_name: *mut PyObject) -> *mut PyObject;
+    pub fn PyObject_GetAttrString(o: *mut PyObject, attr_name: *const c_char) -> *mut PyObject;
+    pub fn PyObject_SetAttr(o: *mut PyObject, attr_name: *mut PyObject, v: *mut PyObject) -> c_int;
+    pub fn PyObject_SetAttrString(o: *mut PyObject, attr_name: *const c_char, v: *mut PyObject) -> c_int;
+    pub fn PyObject_GenericGetAttr(o: *mut PyObject, name: *mut PyObject) -> *mut PyObject;
+    pub fn PyObject_GenericSetAttr(o: *mut PyObject, name: *mut PyObject, value: *mut PyObject) -> c_int;
+    pub fn PyObject_GenericGetDict(o: *mut PyObject, context: *mut c_void) -> *mut PyObject;
+    pub fn PyObject_GenericSetDict(o: *mut PyObject, value: *mut PyObject, context: *mut c_void) -> c_int;
+    pub fn PyObject_Call(callable: *mut PyObject, args: *mut PyObject, kwargs: *mut PyObject) -> *mut PyObject;
+    pub fn PyObject_CallNoArgs(func: *mut PyObject) -> *mut PyObject;
+    pub fn PyObject_CallObject(callable: *mut PyObject, args: *mut PyObject) -> *mut PyObject;
+    pub fn PyCallable_Check(o: *mut PyObject) -> c_int;
+    pub fn PyObject_Repr(o: *mut PyObject) -> *mut PyObject;
+    pub fn PyObject_Str(o: *mut PyObject) -> *mut PyObject;
+    pub fn PyObject_Hash(o: *mut PyObject) -> isize;
+    pub fn PyObject_RichCompare(o1: *mut PyObject, o2: *mut PyObject, opid: c_int) -> *mut PyObject;
+    pub fn PyObject_RichCompareBool(o1: *mut PyObject, o2: *mut PyObject, opid: c_int) -> c_int;
+    pub fn PyObject_IsInstance(inst: *mut PyObject, cls: *mut PyObject) -> c_int;
+    pub fn PyObject_IsSubclass(derived: *mut PyObject, cls: *mut PyObject) -> c_int;
+    pub fn PyObject_GetItem(o: *mut PyObject, key: *mut PyObject) -> *mut PyObject;
+    pub fn PyObject_SetItem(o: *mut PyObject, key: *mut PyObject, v: *mut PyObject) -> c_int;
+    pub fn PyObject_Size(o: *mut PyObject) -> isize;
+    pub fn PyObject_Type(o: *mut PyObject) -> *mut PyObject;
+    // Types
+    pub fn PyType_IsSubtype(a: *mut PyTypeObject, b: *mut PyTypeObject) -> c_int;
+    pub fn PyType_GetFlags(ty: *mut PyTypeObject) -> c_ulong;
+    pub fn PyType_FromSpecWithBases(spec: *mut PyType_Spec, bases: *mut PyObject) -> *mut PyObject;
+    pub fn PyType_GenericAlloc(ty: *mut PyTypeObject, nitems: isize) -> *mut PyObject;
+    pub fn PyType_GetSlot(ty: *mut PyTypeObject, slot: c_int) -> *mut c_void;
+    pub fn PyType_GetName(ty: *mut PyTypeObject) -> *mut PyObject;
+    pub fn PyType_GetQualName(ty: *mut PyTypeObject) -> *mut PyObject;
+    pub fn PyObject_ClearWeakRefs(o: *mut PyObject);
+    pub fn PyObject_GC_UnTrack(op: *mut c_void);
+    // Modules and imports
+    pub fn PyModule_Create2(def: *mut PyModuleDef, module_api_version: c_int) -> *mut PyObject;
+    pub fn PyModule_AddObjectRef(module: *mut PyObject, name: *const c_char, value: *mut PyObject) -> c_int;
+    pub fn PyModule_GetDict(module: *mut PyObject) -> *mut PyObject;
+    pub fn PyImport_ImportModule(name: *const c_char) -> *mut PyObject;
+    pub fn PyImport_Import(name: *mut PyObject) -> *mut PyObject;
+    pub fn PyCFunction_NewEx(ml: *mut PyMethodDef, slf: *mut PyObject, module: *mut PyObject) -> *mut PyObject;
+    pub fn PyCMethod_New(ml: *mut PyMethodDef, slf: *mut PyObject, module: *mut PyObject, cls: *mut PyTypeObject) -> *mut PyObject;
+    // Buffer protocol
+    pub fn PyObject_GetBuffer(exporter: *mut PyObject, view: *mut Py_buffer, flags: c_int) -> c_int;
+    pub fn PyBuffer_Release(view: *mut Py_buffer);
+    pub fn PyBuffer_IsContiguous(view: *const Py_buffer, fort: c_char) -> c_int;
+    pub fn PyBuffer_FillInfo(view: *mut Py_buffer, exporter: *mut PyObject, buf: *mut c_void, len: isize, readonly: c_int, flags: c_int) -> c_int;
+    pub fn PyMemoryView_FromObject(obj: *mut PyObject) -> *mut PyObject;
+    pub fn PyMemoryView_FromMemory(mem: *mut c_char, size: isize, flags: c_int) -> *mut PyObject;
+    // GIL and interpreter state
+    pub fn PyEval_SaveThread() -> *mut PyThreadState;
+    pub fn PyEval_RestoreThread(tstate: *mut PyThreadState);
+    pub fn PyGILState_Ensure() -> c_int;
+    pub fn PyGILState_Release(state: c_int);
+    pub fn Py_IsInitialized() -> c_int;
+    pub fn PyThread_get_thread_ident() -> c_ulong;
+    // Capsules
+    pub fn PyCapsule_New(pointer: *mut c_void, name: *const c_char, destructor: *mut c_void) -> *mut PyObject;
+    pub fn PyCapsule_GetPointer(capsule: *mut PyObject, name: *const c_char) -> *mut c_void;
+}

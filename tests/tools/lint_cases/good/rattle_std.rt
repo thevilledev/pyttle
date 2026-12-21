@@ -1,0 +1,79 @@
+// lint-case: profile=base
+//! What Rattle's std lets an impl define, and the replacements for refused calls.
+
+pub struct Count {
+    n: u32,
+}
+
+impl Iterator for Count {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(0))
+    }
+
+    fn nth(&mut self, _index: usize) -> Option<u32> {
+        None
+    }
+}
+
+impl Clone for Count {
+    fn clone(&self) -> Count {
+        Count { n: self.n }
+    }
+}
+
+impl std::fmt::Write for Count {
+    fn write_str(&mut self, _s: &str) -> std::fmt::Result {
+        Ok(())
+    }
+}
+
+impl PartialEq for Count {
+    fn eq(&self, other: &Count) -> bool {
+        self.n == other.n
+    }
+}
+
+impl Eq for Count {}
+
+impl PartialOrd for Count {
+    fn partial_cmp(&self, other: &Count) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Count {
+    fn cmp(&self, other: &Count) -> std::cmp::Ordering {
+        self.n.cmp(&other.n)
+    }
+}
+
+impl std::io::Read for Count {
+    fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+}
+
+impl Count {
+    /// A named function where an override of `fold` would be refused.
+    pub fn fold_all<B, F: FnMut(B, u32) -> B>(self, init: B, f: F) -> B {
+        Iterator::fold(self, init, f)
+    }
+}
+
+pub fn bytes_of(v: &[u64]) -> usize {
+    v.len() * std::mem::size_of::<u64>()
+}
+
+pub fn leak_name(s: String) -> &'static str {
+    s.leak()
+}
+
+pub fn leak_slot(v: u32) -> &'static mut u32 {
+    Box::leak(Box::new(v))
+}

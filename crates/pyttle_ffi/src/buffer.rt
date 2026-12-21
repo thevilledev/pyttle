@@ -1,0 +1,191 @@
+//! What a buffer's items are, decided from the `format` and `itemsize` fields of a
+//! `Py_buffer` alone: `Dtype`, the `Element` types a typed view can be read as, `Bool8`, the overlap test of two
+//! views, and the reads of a filled view (`format`, `extents`, `consistent`, `items`) that `pyttle`'s views are
+//! built on. Pure code over the struct mirrors; `pyttle::buffer` re-exports the public names beside the views.
+
+use crate::Py_buffer;
+use std::ffi::CStr;
+
+/// The item types a buffer can hold, as far as pyttle reads them; everything else is `Other`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dtype {
+    Bool,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
+    Object,
+    Other,
+}
+
+impl Dtype {
+    /// From a struct-module format and an item size. An empty format is `B`; one leading `@ = < |` is skipped
+    /// and a leading `> !` (big-endian) is `Other`; the rest must be one letter, and the letter's class with the
+    /// item size decides (`l` is 8 bytes natively but 4 in standard-size mode, so the size is never assumed).
+    pub fn parse(format: &[u8], itemsize: isize) -> Dtype {
+        let format: &[u8] = if format.is_empty() { b"B" } else { format };
+        let body = match format.first() {
+            Some(b'@' | b'=' | b'<' | b'|') => format.get(1..).unwrap_or(b""),
+            Some(b'>' | b'!') => return Dtype::Other,
+            _ => format,
+        };
+        let (Some(&letter), 1) = (body.first(), body.len()) else { return Dtype::Other };
+        match (letter, itemsize) {
+            (b'?', 1) => Dtype::Bool,
+            (b'b', 1) => Dtype::I8,
+            (b'B', 1) => Dtype::U8,
+            (b'h' | b'i' | b'l' | b'q' | b'n', 2) => Dtype::I16,
+            (b'h' | b'i' | b'l' | b'q' | b'n', 4) => Dtype::I32,
+            (b'h' | b'i' | b'l' | b'q' | b'n', 8) => Dtype::I64,
+            (b'H' | b'I' | b'L' | b'Q' | b'N', 2) => Dtype::U16,
+            (b'H' | b'I' | b'L' | b'Q' | b'N', 4) => Dtype::U32,
+            (b'H' | b'I' | b'L' | b'Q' | b'N', 8) => Dtype::U64,
+            (b'f', 4) => Dtype::F32,
+            (b'd', 8) => Dtype::F64,
+            (b'O', 8) => Dtype::Object,
+            _ => Dtype::Other,
+        }
+    }
+
+    /// Bytes per item (0 for `Other`).
+    pub fn size(self) -> usize {
+        match self {
+            Dtype::Bool | Dtype::I8 | Dtype::U8 => 1,
+            Dtype::I16 | Dtype::U16 => 2,
+            Dtype::I32 | Dtype::U32 | Dtype::F32 => 4,
+            Dtype::I64 | Dtype::U64 | Dtype::F64 | Dtype::Object => 8,
+            Dtype::Other => 0,
+        }
+    }
+
+    /// numpy's name of the dtype (`"other"` for `Other`).
+    pub fn numpy_name(self) -> &'static str {
+        match self {
+            Dtype::Bool => "bool",
+            Dtype::I8 => "int8",
+            Dtype::U8 => "uint8",
+            Dtype::I16 => "int16",
+            Dtype::U16 => "uint16",
+            Dtype::I32 => "int32",
+            Dtype::U32 => "uint32",
+            Dtype::I64 => "int64",
+            Dtype::U64 => "uint64",
+            Dtype::F32 => "float32",
+            Dtype::F64 => "float64",
+            Dtype::Object => "object",
+            Dtype::Other => "other",
+        }
+    }
+}
+
+/// A type that a buffer item can be read as. Implemented in pyttle only (here and for `ObjectSlot`), for
+/// types whose size is the dtype's size and for which every bit pattern is a valid value.
+pub trait Element: Sized {
+    fn dtype() -> Dtype;
+}
+
+macro_rules! elements {
+    ($($ty:ty => $dtype:ident),* $(,)?) => {$(
+        impl Element for $ty {
+            fn dtype() -> Dtype {
+                Dtype::$dtype
+            }
+        }
+    )*};
+}
+
+elements!(f64 => F64, f32 => F32, i64 => I64, u64 => U64, i32 => I32, u32 => U32, i16 => I16, u16 => U16,
+          i8 => I8, u8 => U8, Bool8 => Bool);
+
+/// One item of a `bool` buffer. Views can hold bytes other than 0 and 1, so it is never read as a Rust `bool`.
+#[repr(transparent)]
+pub struct Bool8(u8);
+
+impl Bool8 {
+    pub fn new(value: bool) -> Bool8 {
+        Bool8(u8::from(value))
+    }
+
+    /// True for any non-zero byte, as numpy reads it.
+    pub fn get(&self) -> bool {
+        self.0 != 0
+    }
+
+    pub fn set(&mut self, value: bool) {
+        self.0 = u8::from(value);
+    }
+}
+
+/// True when two views share any byte (`buf .. buf + len` ranges intersect); empty views share nothing.
+pub fn overlaps(a: &Py_buffer, b: &Py_buffer) -> bool {
+    let range = |view: &Py_buffer| {
+        let start = view.buf as usize;
+        (start, start.saturating_add(usize::try_from(view.len).unwrap_or(0)))
+    };
+    let ((a_start, a_end), (b_start, b_end)) = (range(a), range(b));
+    a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
+
+/// The format of a filled view without its NUL; `B` when the exporter gave none.
+pub fn format(view: &Py_buffer) -> &[u8] {
+    if view.format.is_null() {
+        return b"B";
+    }
+    // SAFETY: the exporter gives a NUL-terminated format that lives as long as the view.
+    unsafe { CStr::from_ptr(view.format) }.to_bytes()
+}
+
+/// The `ndim` extents (or strides) at `pointer`, one of the view's arrays, which live as long as the view.
+pub fn extents(view: &Py_buffer, pointer: *mut isize) -> &[isize] {
+    match usize::try_from(view.ndim) {
+        // SAFETY: the exporter gives `ndim` extents (or strides) that live as long as the view.
+        Ok(count) if count > 0 && !pointer.is_null() => unsafe { std::slice::from_raw_parts(pointer, count) },
+        _ => &[],
+    }
+}
+
+/// True when the length is non-negative and, for `ndim > 0`, the product of the shape (checked, each extent
+/// non-negative) times the item size equals it: `shape` later indexes the items, so a lying exporter is caught.
+pub fn consistent(view: &Py_buffer) -> bool {
+    let mut bytes = usize::try_from(view.itemsize).ok().filter(|_| view.len >= 0);
+    let shape = extents(view, view.shape);
+    for extent in shape {
+        bytes = bytes.and_then(|total| total.checked_mul(usize::try_from(*extent).ok()?));
+    }
+    bytes.is_some_and(|total| shape.is_empty() || isize::try_from(total).ok() == Some(view.len))
+}
+
+/// The items of a filled view as `T`: `None` unless the view is `contiguous` (as the caller found), a whole
+/// number of `T`s and aligned for `T`. `T` must be valid for any bit pattern (an `Element`).
+pub fn items<T: Element>(view: &Py_buffer, contiguous: bool) -> Option<&[T]> {
+    let (size, start) = (std::mem::size_of::<T>(), view.buf as usize);
+    let len = usize::try_from(view.len).unwrap_or(0);
+    if !contiguous || size == 0 || len % size != 0 || (len > 0 && start % std::mem::align_of::<T>() != 0) {
+        return None;
+    }
+    if len == 0 || start == 0 {
+        return Some(&[]);
+    }
+    // SAFETY: `len` contiguous, aligned bytes of the export, alive while the view is held; every element type
+    // is valid for any bit pattern.
+    Some(unsafe { std::slice::from_raw_parts(view.buf as *const T, len / size) })
+}
+
+/// `items` for writing; also `None` for a read-only export. `&mut` to the view makes this the only slice of it.
+pub fn items_mut<T: Element>(view: &mut Py_buffer, contiguous: bool) -> Option<&mut [T]> {
+    let count = items::<T>(view, contiguous)?.len();
+    if view.readonly != 0 {
+        return None;
+    }
+    if count == 0 {
+        return Some(&mut []);
+    }
+    // SAFETY: as in `items`, and the export is writable.
+    Some(unsafe { std::slice::from_raw_parts_mut(view.buf as *mut T, count) })
+}

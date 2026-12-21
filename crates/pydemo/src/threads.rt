@@ -1,0 +1,103 @@
+//! `allow_threads`, signal checks, threads started by Rattle code and stack calibration
+//! (test_threads.py, test_stack.py). The closures given to `allow_threads` capture plain data only; the
+//! worker threads of `parallel_sum` compute on copies and never touch pyttle.
+
+use pyttle::{PyBuffer, PyErr, PyModule, PyObject, PyResult, Python, pyfunctions};
+use std::time::{Duration, Instant};
+
+pyfunctions! {
+    mod thread_fns;
+
+    /// The sum of a float64 buffer, computed with the GIL released.
+    fn sum_released(py: Python, values: PyBuffer<f64>) -> f64 {
+        let data = values.as_slice();
+        py.allow_threads(|| data.iter().sum::<f64>())
+    }
+
+    /// Sleeps `ms` milliseconds with the GIL released (other threads run, and may enter the extension).
+    fn sleep_released(py: Python, ms: u64) -> u64 {
+        py.allow_threads(|| {
+            std::thread::sleep(Duration::from_millis(ms));
+            ms
+        })
+    }
+
+    /// A busy computation of `rounds` steps with the GIL released; returns a checksum.
+    fn busy_released(py: Python, rounds: u64) -> u64 {
+        py.allow_threads(|| busy(rounds))
+    }
+
+    /// Calls `function()` after sleeping `ms` milliseconds without the GIL: re-entry from another thread.
+    fn call_after(py: Python, ms: u64, function: &PyObject) -> PyResult<PyObject> {
+        py.allow_threads(|| std::thread::sleep(Duration::from_millis(ms)));
+        function.call0()
+    }
+
+    /// Spins with the GIL held, calling `check_signals` every 1,000 steps, until a signal handler raises
+    /// (the error is returned) or `limit_ms` passes (returns False).
+    fn spin_checked(py: Python, limit_ms: u64) -> PyResult<bool> {
+        let start = Instant::now();
+        let mut steps: u64 = 0;
+        while start.elapsed() < Duration::from_millis(limit_ms) {
+            steps = steps.wrapping_add(1);
+            if steps % 1000 == 0 {
+                py.check_signals()?;
+            }
+        }
+        Ok(false)
+    }
+
+    /// The sum of a float64 buffer by `workers` Rattle threads, while this thread waits with the GIL released.
+    fn parallel_sum(py: Python, values: PyBuffer<f64>, workers: usize) -> PyResult<f64> {
+        if workers == 0 || workers > 64 {
+            return Err(PyErr::value_error("workers must be 1 to 64"));
+        }
+        let data = values.as_slice();
+        py.allow_threads(|| split_sum(data, workers)).ok_or_else(|| PyErr::runtime_error("a worker thread failed"))
+    }
+
+    /// `repr(object)` from native code (the deep-repr calibration test).
+    fn repr_of(object: &PyObject) -> PyResult<String> {
+        object.repr()
+    }
+
+    /// Calls `function(depth - 1)` while `depth > 0`: Python -> Rattle -> Python .. `depth` levels.
+    fn nest(function: &PyObject, depth: u64) -> PyResult<PyObject> {
+        if depth == 0 {
+            return Ok(function.py().none());
+        }
+        function.call1(depth - 1)
+    }
+}
+
+/// A loop the optimizer cannot fold away.
+fn busy(rounds: u64) -> u64 {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for round in 0..rounds {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state = state.wrapping_add(round);
+    }
+    state
+}
+
+/// Sums `data` in `workers` chunks on threads of their own; `None` if a thread could not be started or failed.
+fn split_sum(data: &[f64], workers: usize) -> Option<f64> {
+    let size = data.len().div_ceil(workers).max(1);
+    let mut handles = Vec::new();
+    for chunk in data.chunks(size) {
+        let owned: Vec<f64> = chunk.to_vec();
+        handles.push(std::thread::Builder::new().spawn(move || owned.iter().sum::<f64>()).ok()?);
+    }
+    let mut total = 0.0;
+    for handle in handles {
+        total += handle.join().ok()?;
+    }
+    Some(total)
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    let _ = py;
+    thread_fns::register(module)
+}

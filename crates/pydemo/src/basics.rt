@@ -1,0 +1,344 @@
+//! Module facts, errors, the object protocol, callbacks and the low-level module pieces
+//! (test_module.py, test_errors.py, test_refcount.py).
+
+use pyttle::{
+    CompareOp, Exc, IntoPyObject, ExcCell, ObjCell, PyByteArray, PyBytes, PyDict, PyErr, PyList, PyModule, PyObject, PyResult,
+    PyTuple, Python, ffi, names, pyfunctions,
+};
+
+pub static DEMO_ERROR: ExcCell = ExcCell::new();
+/// A subclass of `DemoError` whose name has a dotted module part.
+static DEEP_ERROR: ExcCell = ExcCell::new();
+/// Filled by Python code through `adopt_error`.
+static ADOPTED: ExcCell = ExcCell::new();
+/// Never created: raising it is a `SystemError`.
+static NEVER: ExcCell = ExcCell::new();
+/// Created by `create_reentrant`, whose base class may call it again while the class is being made.
+static REENTRANT: ExcCell = ExcCell::new();
+static HELD: ObjCell = ObjCell::new();
+static LAZY: ObjCell = ObjCell::new();
+
+pyfunctions! {
+    mod basic_fns;
+
+    fn fail(kind: i64) -> PyResult<()> {
+        match kind {
+            0 => Err(PyErr::new(Exc::ValueError, "bad value")),
+            1 => Err(DEMO_ERROR.err("demo failure")),
+            2 => Ok(()),
+            3 => Err(DEEP_ERROR.err("deep failure")),
+            4 => Err(ADOPTED.err("adopted failure")),
+            _ => Err(NEVER.err("never created")),
+        }
+    }
+
+    /// Calls back into Python.
+    fn apply(function: &PyObject, argument: PyObject) -> PyResult<PyObject> {
+        function.call1(argument)
+    }
+
+    /// Raises the builtin exception number `index` (the order of `Exc::ALL`).
+    fn raise_exc(index: usize, message: &str) -> PyResult<()> {
+        match Exc::ALL.get(index) {
+            Some(kind) => Err(PyErr::new(*kind, message)),
+            None => Ok(()),
+        }
+    }
+
+    fn exc_count() -> usize {
+        Exc::ALL.len()
+    }
+
+    /// `PyErr::fetch` with nothing set.
+    fn fetch_empty(py: Python) -> PyResult<()> {
+        Err(PyErr::fetch(py))
+    }
+
+    /// Returns a value while an exception is pending: a bug that CPython (or checked mode) reports.
+    fn pending_and_value(py: Python) -> i64 {
+        PyErr::new(Exc::KeyError, "left pending").restore(py);
+        1
+    }
+
+    fn with_cause(py: Python) -> PyResult<()> {
+        Err(PyErr::new(Exc::RuntimeError, "outer").with_cause(py, PyErr::new(Exc::KeyError, "inner")))
+    }
+
+    fn raise_instance(py: Python, exception: PyObject) -> PyResult<()> {
+        Err(PyErr::from_instance(py, exception))
+    }
+
+    fn os_error_code(errno: i64) -> PyResult<()> {
+        let errno = i32::try_from(errno).map_err(|_| PyErr::overflow_error("errno out of range"))?;
+        Err(PyErr::os_error_code(errno, "no such thing"))
+    }
+
+    /// Opens a file and drops it: `std::io::Error` becomes the matching `OSError` subclass.
+    fn open_file(path: &str) -> PyResult<bool> {
+        let file = std::fs::File::open(path)?;
+        drop(file);
+        Ok(true)
+    }
+
+    fn warn(py: Python, message: &str) -> PyResult<()> {
+        pyttle::err::warn(py, Exc::UserWarning, message, 1)
+    }
+
+    /// Calls `function` and describes the exception it raised: message, `ValueError`?, matches `class`?
+    fn catch(py: Python, function: &PyObject, class: &PyObject) -> PyResult<(String, (bool, bool))> {
+        match function.call0() {
+            Ok(_) => Ok((String::from("no error"), (false, false))),
+            Err(error) => Ok((error.message(py), (error.is_instance_of(py, Exc::ValueError), error.matches(py, class)))),
+        }
+    }
+
+    /// The exception instance that `function` raised, as a value.
+    fn catch_value(py: Python, function: &PyObject) -> PyResult<PyObject> {
+        match function.call0() {
+            Ok(value) => Ok(value),
+            Err(error) => Ok(error.value(py)),
+        }
+    }
+
+    fn adopt_error(py: Python, class: PyObject) {
+        ADOPTED.adopt(py, class);
+    }
+
+    /// `ExcCell::create` again: the class made first.
+    fn demo_error_again(py: Python) -> PyResult<PyObject> {
+        DEMO_ERROR.create(py, c"pydemo.DemoError", c"Raised by the demo.", Exc::ValueError)
+    }
+
+    /// `ExcCell::create_with_base` with a Python base class (whose `__init_subclass__` may re-enter).
+    fn create_reentrant(py: Python, base: &PyObject) -> PyResult<PyObject> {
+        REENTRANT.create_with_base(py, c"pydemo.Reentrant", c"", base)
+    }
+
+}
+
+// A second group: one invocation stays under the limit of 40 items.
+pyfunctions! {
+    mod object_fns;
+
+    /// repr, str, type name, truth, `is None`, `len` (or -1), `hash` (or -1).
+    fn describe(object: &PyObject) -> PyResult<(String, (String, (String, (bool, bool)))) > {
+        Ok((object.repr()?, (object.str()?, (object.type_name(), (object.is_true()?, object.is_none())))))
+    }
+
+    fn length(object: &PyObject) -> PyResult<usize> {
+        object.len()
+    }
+
+    fn hash_of(object: &PyObject) -> PyResult<isize> {
+        object.hash()
+    }
+
+    fn get_item(object: &PyObject, key: PyObject) -> PyResult<PyObject> {
+        object.get_item(key)
+    }
+
+    fn set_item(object: &PyObject, key: PyObject, value: PyObject) -> PyResult<()> {
+        object.set_item(key, value)
+    }
+
+    fn get_attr(object: &PyObject, name: &str) -> PyResult<PyObject> {
+        object.getattr_str(name)
+    }
+
+    fn set_attr(object: &PyObject, name: &str, value: PyObject) -> PyResult<()> {
+        object.setattr_str(name, &value)
+    }
+
+    fn call_upper(object: &PyObject) -> PyResult<PyObject> {
+        object.call_method0(c"upper")
+    }
+
+    fn call_kw(function: &PyObject, args: PyTuple, kwargs: Option<PyDict> = None) -> PyResult<PyObject> {
+        function.call(&args, kwargs.as_ref())
+    }
+
+    fn same(a: &PyObject, b: &PyObject) -> bool {
+        a.is(b)
+    }
+
+    fn equal(a: &PyObject, b: &PyObject) -> PyResult<bool> {
+        a.eq(b)
+    }
+
+    /// `a OP b` with OP the raw operator number (0 for `<` .. 5 for `>=`).
+    fn compare(a: &PyObject, b: &PyObject, op: i64) -> PyResult<PyObject> {
+        let op = i32::try_from(op).ok().and_then(CompareOp::from_raw).ok_or_else(|| PyErr::value_error("bad operator"))?;
+        a.rich_compare(b, op)
+    }
+
+    fn instance_of(object: &PyObject, class: &PyObject) -> PyResult<bool> {
+        object.is_instance(class)
+    }
+
+    fn items_of(object: &PyObject) -> PyResult<Vec<PyObject>> {
+        let mut items = Vec::new();
+        object.for_each(|item| {
+            items.push(item);
+            Ok(())
+        })?;
+        Ok(items)
+    }
+
+    fn type_of(object: &PyObject) -> PyObject {
+        object.get_type()
+    }
+
+    /// A dict built natively, and the items of one read natively.
+    fn make_dict(py: Python, keys: &PyObject) -> PyResult<PyDict> {
+        let dict = PyDict::new(py)?;
+        let mut index = 0usize;
+        keys.for_each(|key| {
+            dict.set(key.extract::<String>()?, index)?;
+            index += 1;
+            Ok(())
+        })?;
+        Ok(dict)
+    }
+
+    fn dict_items(dict: PyDict, key: &str) -> PyResult<(Vec<(PyObject, PyObject)>, (usize, Option<PyObject>))> {
+        Ok((dict.items()?, (dict.len(), dict.get(key)?)))
+    }
+
+    fn list_ops(py: Python, list: PyList, extra: PyObject) -> PyResult<(usize, PyObject)> {
+        list.append(&extra)?;
+        let _ = py;
+        Ok((list.len(), list.get(0)?))
+    }
+
+    fn tuple_get(tuple: PyTuple, index: usize) -> PyResult<(usize, PyObject)> {
+        Ok((tuple.len(), tuple.get(index)?))
+    }
+
+    fn bytes_ops(py: Python, data: PyBytes) -> PyResult<PyBytes> {
+        let mut copy: Vec<u8> = data.as_bytes().to_vec();
+        copy.reverse();
+        PyBytes::new(py, &copy)
+    }
+
+    fn bytearray_ops(py: Python, length: usize, fill: PyByteArray) -> PyResult<(PyByteArray, usize)> {
+        let made = PyByteArray::zeroed(py, length)?;
+        let mut fill = fill;
+        for (index, byte) in fill.as_mut_bytes().iter_mut().enumerate() {
+            *byte = (index % 256) as u8;
+        }
+        Ok((made, fill.len()))
+    }
+
+    fn cell_set(py: Python, value: PyObject) {
+        HELD.set(py, value);
+    }
+
+    fn cell_get(py: Python) -> Option<PyObject> {
+        HELD.get(py)
+    }
+
+    /// A list made once, on first use.
+    fn cell_lazy(py: Python) -> PyResult<PyObject> {
+        LAZY.get_or_try_init(py, make_lazy)
+    }
+
+    fn _selftest_clean_doc(text: &str) -> String {
+        names::clean_doc(text)
+    }
+
+    /// The pure helpers of `names`; the result lists the cases that failed.
+    fn _selftest_names() -> Vec<String> {
+        let mut failed = Vec::new();
+        let cases = [
+            ("short_name", names::short_name("pydemo.sub.Deep") == "Deep" && names::short_name("Plain") == "Plain"),
+            ("without_nul", names::without_nul("abc\0") == "abc" && names::without_nul("abc") == "abc"),
+            ("is_dunder", names::is_dunder("__len__") && !names::is_dunder("_len_") && !names::is_dunder("____")),
+            ("is_binary_dunder", names::is_binary_dunder("__add__") && !names::is_binary_dunder("__len__")),
+            ("is_slot_dunder", names::is_slot_dunder("__len__") && !names::is_slot_dunder("__reduce__")),
+            ("checked", names::checked("ok\0").is_ok() && names::checked("ok").is_ok() && names::checked("a\0b\0").is_err()),
+            ("doc", names::doc("\0").is_ok_and(|it| it.is_null()) && names::doc("a\0b").is_err()),
+            ("leaked", names::leaked_c_text("x").is_ok_and(|it| names::c_text_equals(it, "x")) && names::leaked_c_text("a\0").is_err()),
+        ];
+        for (name, ok) in cases {
+            if !ok {
+                failed.push(String::from(name));
+            }
+        }
+        failed
+    }
+}
+
+fn make_lazy(py: Python) -> PyResult<PyObject> {
+    Ok(PyList::new(py, Vec::new())?.into_object())
+}
+
+pyfunctions! {
+    mod sub_fns;
+
+    /// Twice the argument.
+    fn double(value: i64) -> i64 {
+        value.wrapping_mul(2)
+    }
+}
+
+/// METH_O with a bound `self`: returns `(self, argument)`.
+extern "C" fn pair_o(slf: *mut ffi::PyObject, argument: *mut ffi::PyObject) -> *mut ffi::PyObject {
+    // SAFETY: CPython holds the GIL while it calls a builtin function.
+    let py = unsafe { Python::assume_gil_acquired() };
+    // SAFETY: the bound self and the argument are live for the call.
+    let items = unsafe { vec![PyObject::from_borrowed_ptr(slf), PyObject::from_borrowed_ptr(argument)] };
+    pyttle::callback::ret(py, PyTuple::new(py, items))
+}
+
+/// METH_FASTCALL without keywords: the number of arguments.
+extern "C" fn count_fast(slf: *mut ffi::PyObject, args: *const *mut ffi::PyObject, nargs: isize) -> *mut ffi::PyObject {
+    let _ = (slf, args);
+    // SAFETY: CPython holds the GIL while it calls a builtin function.
+    let py = unsafe { Python::assume_gil_acquired() };
+    pyttle::callback::ret(py, nargs)
+}
+
+/// Returns NULL without setting an exception (a bug that CPython reports as `SystemError`).
+extern "C" fn null_o(slf: *mut ffi::PyObject, argument: *mut ffi::PyObject) -> *mut ffi::PyObject {
+    let _ = (slf, argument);
+    std::ptr::null_mut()
+}
+
+fn add_raw(py: Python, module: &PyModule) -> PyResult<()> {
+    let bound = IntoPyObject::into_pyobject("bound", py)?;
+    let module_name = module.as_object().getattr(c"__name__")?;
+    let pair = pyttle::module::raw_function(
+        py, "raw_pair\0", "Returns (self, argument).\0", ffi::METH_O, ffi::fn_o(pair_o), Some(&bound), Some(&module_name),
+    )?;
+    module.add(c"raw_pair", pair)?;
+    let count =
+        pyttle::module::raw_function(py, "raw_count", "", ffi::METH_FASTCALL, ffi::fn_fast(count_fast), None, Some(&module_name))?;
+    module.add(c"raw_count", count)?;
+    let null = pyttle::module::raw_function(py, "raw_null\0", "\0", ffi::METH_O, ffi::fn_o(null_o), None, None)?;
+    module.add(c"raw_null", null)
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    basic_fns::register(module)?;
+    object_fns::register(module)?;
+    let demo = DEMO_ERROR.create(py, c"pydemo.DemoError", c"Raised by the demo.", Exc::ValueError)?;
+    module.add(c"DemoError", &demo)?;
+    module.add(c"DeepError", DEEP_ERROR.create_with_base(py, c"pydemo.sub.DeepError", c"", &demo)?)?;
+    module.add(c"ANSWER", 42i64)?;
+    module.add(c"RATIO", 0.5f64)?;
+    module.add(c"NAME", "pydemo")?;
+    module.add(c"ENABLED", true)?;
+    module.add(c"NOTHING", py.none())?;
+    add_raw(py, module)?;
+    let sub = module.new_submodule(py, "pydemo.sub", "A submodule made by new_submodule.")?;
+    sub.add(c"VALUE", 7i64)?;
+    sub_fns::register(&sub)
+}
+
+/// The second module of the shared object (`PyInit_pydemo2`).
+pub fn init_second(py: Python, module: &PyModule) -> PyResult<()> {
+    module.add(c"ANSWER", 43i64)?;
+    module.add(c"NAME", "pydemo2")?;
+    let _ = py;
+    sub_fns::register(module)
+}

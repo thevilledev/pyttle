@@ -1,0 +1,262 @@
+//! Map and set conversions, the `PySet` / `PySlice` /
+//! `PyIterator` wrappers, `*args` / `**kwargs` capture, `__text_signature__`, Python names of functions named
+//! after Rust keywords, `Result<T, E: Into<PyErr>>` returns and the re-entrancy depth guard. Classes that use
+//! them are in `holders.rt`. Tests: `tests/py/pydemo/test_extras.py`.
+
+use pyttle::{
+    Exc, PyDict, PyErr, PyIterator, PyModule, PyObject, PyResult, PySet, PySlice, PyTuple, Python, VarArgs, VarKwargs,
+    pyfunctions,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::ParseIntError;
+
+/// A binding crate's own error type: `?` works on the errors it wraps, and the
+/// trampolines convert it with `Into<PyErr>`.
+pub enum DemoError {
+    Parse(ParseIntError),
+    Negative(i64),
+    Python(PyErr),
+}
+
+impl From<ParseIntError> for DemoError {
+    fn from(error: ParseIntError) -> DemoError {
+        DemoError::Parse(error)
+    }
+}
+
+impl From<PyErr> for DemoError {
+    fn from(error: PyErr) -> DemoError {
+        DemoError::Python(error)
+    }
+}
+
+impl From<DemoError> for PyErr {
+    fn from(error: DemoError) -> PyErr {
+        match error {
+            DemoError::Parse(error) => PyErr::new(Exc::ValueError, format!("not an integer: {}", error)),
+            DemoError::Negative(value) => PyErr::new(Exc::ArithmeticError, format!("negative: {}", value)),
+            DemoError::Python(error) => error,
+        }
+    }
+}
+
+/// `text` as a non-negative integer.
+pub fn parse_positive(text: &str) -> Result<i64, DemoError> {
+    let value: i64 = text.trim().parse()?;
+    if value < 0 {
+        return Err(DemoError::Negative(value));
+    }
+    Ok(value)
+}
+
+pyfunctions! {
+    mod map_fns;
+
+    fn id_btreemap(value: BTreeMap<String, i64>) -> BTreeMap<String, i64> { value }
+    fn id_hashmap(value: HashMap<i64, Vec<f64>>) -> HashMap<i64, Vec<f64>> { value }
+    fn id_nested_map(value: BTreeMap<String, BTreeMap<i64, bool>>) -> BTreeMap<String, BTreeMap<i64, bool>> { value }
+    fn id_btreeset(value: BTreeSet<i64>) -> BTreeSet<i64> { value }
+    fn id_hashset(value: HashSet<String>) -> HashSet<String> { value }
+    fn id_map_list(value: Vec<BTreeMap<String, Option<i64>>>) -> Vec<BTreeMap<String, Option<i64>>> { value }
+
+    /// The keys of a map in `BTreeMap` order, which sorts them.
+    fn sorted_keys(value: BTreeMap<String, PyObject>) -> Vec<String> {
+        value.into_iter().map(|(key, _)| key).collect()
+    }
+
+    /// Word counts as a `HashMap` (the dict's order is then the map's iteration order).
+    fn word_counts(text: &str) -> HashMap<String, i64> {
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        for word in text.split_whitespace() {
+            let count = counts.entry(String::from(word)).or_insert(0);
+            *count = count.wrapping_add(1);
+        }
+        counts
+    }
+}
+
+pyfunctions! {
+    mod wrapper_fns;
+
+    /// A `set` (or a `frozenset`) of the items.
+    fn set_of(py: Python, items: Vec<PyObject>, frozen: bool = false) -> PyResult<PySet> {
+        if frozen { PySet::frozen(py, items) } else { PySet::new(py, items) }
+    }
+
+    /// (len, key in set, is frozen) of a set argument.
+    fn set_facts(value: &PySet, key: PyObject) -> PyResult<(usize, bool, bool)> {
+        Ok((value.len(), value.contains(key)?, value.is_frozen()))
+    }
+
+    fn set_add(value: &PySet, key: PyObject) -> PyResult<()> {
+        value.add(key)
+    }
+
+    fn set_discard(value: &PySet, key: PyObject) -> PyResult<bool> {
+        value.discard(key)
+    }
+
+    /// The items of a set as a list (the set's iteration order).
+    fn set_items(value: &PySet) -> PyResult<Vec<PyObject>> {
+        value.items()
+    }
+
+    /// `slice(start, stop, step)` made natively.
+    fn make_slice(py: Python, start: Option<isize> = None, stop: Option<isize> = None, step: Option<isize> = None) -> PyResult<PySlice> {
+        PySlice::new(py, start, stop, step)
+    }
+
+    /// (start, stop, step, count) of a slice over `length` items.
+    fn slice_indices(value: &PySlice, length: usize) -> PyResult<(isize, isize, isize, usize)> {
+        let indices = value.indices(length)?;
+        Ok((indices.start, indices.stop, indices.step, indices.count))
+    }
+
+    /// The sum of any iterable of numbers (generators included), taken item by item.
+    fn iter_sum(values: PyIterator) -> PyResult<f64> {
+        let mut sum = 0.0;
+        for item in values {
+            sum += item?.extract::<f64>()?;
+        }
+        Ok(sum)
+    }
+
+    /// The first `count` items of an iterable, through `PyObject::iter`.
+    fn iter_take(values: &PyObject, count: usize) -> PyResult<Vec<PyObject>> {
+        let mut taken: Vec<PyObject> = Vec::new();
+        for item in values.iter()?.take(count) {
+            taken.push(item?);
+        }
+        Ok(taken)
+    }
+
+    /// `iter(value)` handed back to Python.
+    fn iter_of(value: PyIterator) -> PyIterator {
+        value
+    }
+}
+
+pyfunctions! {
+    mod rest_fns;
+
+    /// Everything a call can pass: `a` by position or keyword, the rest of the positional arguments, `b` only by
+    /// keyword, the unknown keywords.
+    fn collect(a: i64, args: VarArgs, b: i64 = 2, kwargs: VarKwargs) -> (i64, PyTuple, i64, PyDict) {
+        (a, args.0, b, kwargs.0)
+    }
+
+    fn star_count(args: VarArgs) -> usize {
+        args.0.len()
+    }
+
+    /// The sorted names of the keyword arguments.
+    fn keyword_names(kwargs: VarKwargs) -> PyResult<Vec<String>> {
+        let mut names: Vec<String> = Vec::new();
+        for (key, _) in kwargs.0.items()? {
+            names.push(key.extract::<String>()?);
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    /// A required keyword-only parameter after `*args`.
+    fn tail(args: VarArgs, last: &str) -> (usize, String) {
+        (args.0.len(), String::from(last))
+    }
+
+    /// `function(*args, **kwargs)` from native code: what a decorator does.
+    fn forward(function: &PyObject, args: VarArgs, kwargs: VarKwargs) -> PyResult<PyObject> {
+        function.call(&args.0, Some(&kwargs.0))
+    }
+}
+
+pyfunctions! {
+    mod signature_fns;
+
+    /// Defaults with a Python spelling and one without.
+    fn spelled(
+        a: i64 = -1,
+        b: f64 = 1e-3,
+        c: bool = true,
+        d: Option<i64> = Some(3),
+        e: &str = "text",
+        f: Vec<i64> = Vec::new(),
+        g: u32 = 7u32,
+    ) -> ((i64, f64, bool, Option<i64>), (String, Vec<i64>, u32)) {
+        ((a, b, c, d), (String::from(e), f, g))
+    }
+
+    /// Integer literals that Rust reads as decimal and Python spells without leading zeros or extra `_`.
+    fn literal_spellings(a: i64 = 007, b: i64 = 1_000_, c: i64 = -0_0) -> (i64, i64, i64) {
+        (a, b, c)
+    }
+
+    /// A required parameter after one with a default has no Python spelling: no signature.
+    fn odd_order(a: i64 = 1, b: i64) -> i64 {
+        a.wrapping_sub(b)
+    }
+
+    fn with_token(py: Python, value: i64, scale: i64 = 10) -> i64 {
+        let _ = py;
+        value.wrapping_mul(scale)
+    }
+
+    /// Named after a Rust keyword: Python sees `type`, and its parameter `in`.
+    fn r#type(r#in: &PyObject) -> String {
+        r#in.qualified_type_name()
+    }
+
+    fn r#match(pattern: &str, r#where: &str = "") -> bool {
+        r#where.contains(pattern)
+    }
+}
+
+pyfunctions! {
+    mod result_fns;
+
+    /// A `Result` with the crate's own error type; `?` on `ParseIntError` inside.
+    fn parse_count(text: &str) -> Result<i64, DemoError> {
+        parse_positive(text)
+    }
+
+    /// `?` on both error kinds: a `PyErr` from a conversion and a `ParseIntError`.
+    fn parse_item(values: &PyObject, index: usize) -> Result<i64, DemoError> {
+        let item = values.get_item(index)?;
+        let text: String = item.extract()?;
+        Ok(text.parse::<i64>()?)
+    }
+
+    /// A list of results: the first error wins.
+    fn parse_all(texts: Vec<String>) -> Result<Vec<i64>, DemoError> {
+        texts.iter().map(|text| parse_positive(text)).collect()
+    }
+}
+
+pyfunctions! {
+    mod depth_fns;
+
+    /// Sets the re-entrancy limit of native calls; returns the previous one.
+    fn _set_depth_limit(limit: usize) -> usize {
+        pyttle::callback::set_depth_limit(limit)
+    }
+
+    /// How many trampolines run on this thread (this one included).
+    fn _depth() -> usize {
+        pyttle::callback::depth()
+    }
+
+    /// `function(argument)` while counted as one more level (the depth tests nest through it).
+    fn reenter(function: &PyObject, argument: &PyObject) -> PyResult<PyObject> {
+        function.call1(argument)
+    }
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    let _ = py;
+    map_fns::register(module)?;
+    wrapper_fns::register(module)?;
+    rest_fns::register(module)?;
+    signature_fns::register(module)?;
+    result_fns::register(module)?;
+    depth_fns::register(module)
+}

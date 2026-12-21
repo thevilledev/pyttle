@@ -1,0 +1,21 @@
+pyttle
+Copyright 2026 thevilledev
+
+This repository contains no code of other projects. It uses the C interfaces of CPython (the limited API) and, in
+examples/ufuncs, of NumPy; the declarations were written for this repository and are checked against CPython's
+headers. The design follows the ideas of PyO3 (https://github.com/PyO3/pyo3), without code from it.
+
+The repository contains no binaries. An extension module that you build with it does contain other people's code,
+because the compiler links its standard library into the file. If you distribute such a module, their notices apply
+to it:
+
+Built with the Rattle compiler (--backend rattle):
+  The Rattle standard library (https://github.com/anthropics/rattle), the crates access, alloc, core, global, heap,
+  os and std of rattle/library. Apache-2.0, Copyright 2026 Anthropic PBC. Parts of it come from other projects, under
+  licenses of their own. See NOTICE and rattle/NOTICE of that repository (the entries that name library/), and the
+  license files in the third_party folders below rattle/library.
+
+Built with rustc (--backend shadow):
+  Rust's standard library (https://github.com/rust-lang/rust). MIT or Apache-2.0, Copyright (c) The Rust Project
+  Contributors. The notices of the library and its dependencies come with the toolchain, in share/doc/rust
+  (COPYRIGHT-library.html and licenses/).

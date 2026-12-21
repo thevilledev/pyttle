@@ -1,0 +1,83 @@
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+//! primes: long computations that let other Python threads run, that Ctrl-C can stop, and that use threads of
+//! their own.
+
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+use pyttle::{PyErr, PyModule, PyResult, Python, pyfunctions, pymodule};
+
+pyfunctions! {
+    mod primes_fns;
+
+    /// The number of primes in start, start + 1, .. stop - 1, computed with the GIL released: other Python
+    /// threads run meanwhile, and several of them can be in here at once.
+    fn count(py: Python, start: u64, stop: u64) -> u64 {
+        // The closure takes plain values only. A PyObject or the token `py` in it does not compile.
+        py.allow_threads(|| primes_between(start, stop))
+    }
+
+    /// The same with the GIL held, for comparison. It runs pending signal handlers now and then, so that Ctrl-C
+    /// raises KeyboardInterrupt.
+    fn count_holding(py: Python, start: u64, stop: u64) -> PyResult<u64> {
+        let mut found = 0;
+        for candidate in start..stop {
+            if candidate % 1024 == 0 {
+                py.check_signals()?;
+            }
+            found += u64::from(is_prime(candidate));
+        }
+        Ok(found)
+    }
+
+    /// The number of primes below `stop`, counted by `workers` native threads. They never touch Python; this
+    /// thread waits for them without the GIL.
+    fn count_parallel(py: Python, stop: u64, workers: u64 = 4) -> PyResult<u64> {
+        if workers == 0 || workers > 64 {
+            return Err(PyErr::value_error("workers must be 1 to 64"));
+        }
+        py.allow_threads(|| spread(stop, workers)).ok_or_else(|| PyErr::runtime_error("a worker thread failed"))
+    }
+}
+
+fn is_prime(n: u64) -> bool {
+    if n < 4 {
+        return n > 1;
+    }
+    let mut divisor = 3;
+    while divisor <= n / divisor {
+        if n % divisor == 0 {
+            return false;
+        }
+        divisor += 2;
+    }
+    n % 2 == 1
+}
+
+fn primes_between(start: u64, stop: u64) -> u64 {
+    (start..stop).map(|n| u64::from(is_prime(n))).sum()
+}
+
+/// One thread per part of 0..stop; None if a thread could not be started.
+fn spread(stop: u64, workers: u64) -> Option<u64> {
+    let size = stop.div_ceil(workers);
+    let mut threads = Vec::new();
+    for worker in 0..workers {
+        let start = worker.saturating_mul(size).min(stop);
+        let end = start.saturating_add(size).min(stop);
+        threads.push(std::thread::Builder::new().spawn(move || primes_between(start, end)).ok()?);
+    }
+    let mut total = 0;
+    for thread in threads {
+        total += thread.join().ok()?;
+    }
+    Some(total)
+}
+
+fn primes_init(_py: Python, module: &PyModule) -> PyResult<()> {
+    primes_fns::register(module)
+}
+
+pymodule!(PyInit_primes, "primes", "Threads and the GIL.", primes_init);

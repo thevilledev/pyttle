@@ -1,0 +1,264 @@
+//! `Counter`, a mutable class with setters, a classmethod and `&mut self` methods, and its extra method block (`pymethods!`); `Note`, a frozen
+//! class with an instance dict and a setter on `&self`; functions over `PyRef` / `PyRefMut`; and `NativeArray`
+//! exporters of every dtype. Tests: `tests/py/pydemo/test_export.py`.
+
+use pyttle::{
+    Bool8, CompareOp, Exc, Exportable, NativeArray, PyErr, PyModule, PyObject, PyRef, PyRefMut, PyResult, Python, pyclass,
+    pyfunctions, pymethods,
+};
+use std::cell::Cell;
+
+/// A counter changed in place; `history` keeps the values it had before each change.
+pub struct Counter {
+    value: i64,
+    step: i64,
+    history: Vec<i64>,
+}
+
+impl Counter {
+    fn remember(&mut self) -> PyResult<()> {
+        self.history.try_reserve(1)?;
+        self.history.push(self.value);
+        Ok(())
+    }
+}
+
+fn overflow() -> PyErr {
+    PyErr::new(Exc::OverflowError, "counter overflow")
+}
+
+pyclass! {
+    mod counter_glue;
+    /// A counter that native methods change in place.
+    class Counter("pydemo.Counter", subclass, weakref, mutable) extends [counter_more] {
+        #[new]
+        fn new(value: i64 = 0, step: i64 = 1) -> PyResult<Counter> {
+            if step == 0 {
+                return Err(PyErr::new(Exc::ValueError, "step must not be zero"));
+            }
+            Ok(Counter { value, step, history: Vec::new() })
+        }
+
+        /// The current value.
+        #[getter]
+        fn value(&self) -> i64 {
+            self.value
+        }
+
+        #[setter]
+        fn set_value(&mut self, value: i64) -> PyResult<()> {
+            self.remember()?;
+            self.value = value;
+            Ok(())
+        }
+
+        /// What one increment adds.
+        #[getter]
+        fn step(&self) -> i64 {
+            self.step
+        }
+
+        #[setter]
+        fn set_step(&mut self, step: i64) -> PyResult<()> {
+            if step == 0 {
+                return Err(PyErr::new(Exc::ValueError, "step must not be zero"));
+            }
+            self.step = step;
+            Ok(())
+        }
+
+        /// A property with a setter and no getter: sets the value and forgets the history.
+        #[setter]
+        fn set_restart(&mut self, value: i64) -> PyResult<()> {
+            self.history.clear();
+            self.value = value;
+            Ok(())
+        }
+
+        /// Adds `times` steps and returns the new value.
+        fn increment(&mut self, times: i64 = 1) -> PyResult<i64> {
+            let next = self.step.checked_mul(times).and_then(|delta| self.value.checked_add(delta)).ok_or_else(overflow)?;
+            self.remember()?;
+            self.value = next;
+            Ok(next)
+        }
+
+        fn peek(&self) -> i64 {
+            self.value
+        }
+
+        /// Calls `function(argument)` while this counter is mutably borrowed.
+        fn apply(&mut self, function: &PyObject, argument: &PyObject) -> PyResult<PyObject> {
+            let result = function.call1(argument)?;
+            self.remember()?;
+            Ok(result)
+        }
+
+        /// Calls `function(argument)` while this counter is borrowed for reading.
+        fn observe(&self, function: &PyObject, argument: &PyObject) -> PyResult<PyObject> {
+            function.call1(argument)
+        }
+
+        /// A counter of the class it is called through (a subclass gets an instance of itself).
+        #[classmethod]
+        fn starting_at(cls: &PyObject, py: Python, value: i64) -> PyResult<PyObject> {
+            pyttle::class::new_instance_of(py, cls, Counter { value, step: 1, history: Vec::new() })
+        }
+
+        /// The name of the class it is called through.
+        #[classmethod]
+        fn class_name(cls: &PyObject) -> PyResult<PyObject> {
+            cls.getattr(c"__name__")
+        }
+
+        #[staticmethod]
+        fn limit() -> i64 {
+            i64::MAX
+        }
+
+        fn __repr__(&self) -> String {
+            format!("Counter({}, step={})", self.value, self.step)
+        }
+
+        fn __richcmp__(&self, other: PyRef<Counter>, op: CompareOp) -> bool {
+            op.matches(self.value.cmp(&other.value))
+        }
+
+        fn __len__(&self) -> usize {
+            self.history.len()
+        }
+    }
+}
+
+pymethods! {
+    mod counter_more;
+    for Counter {
+        /// The earlier values, oldest first.
+        fn history(&self) -> Vec<i64> {
+            self.history.clone()
+        }
+
+        /// Goes back to the previous value and returns it.
+        fn undo(&mut self) -> PyResult<i64> {
+            let Some(previous) = self.history.pop() else {
+                return Err(PyErr::new(Exc::IndexError, "nothing to undo"));
+            };
+            self.value = previous;
+            Ok(previous)
+        }
+
+        fn __getitem__(&self, index: i64) -> PyResult<i64> {
+            let found = usize::try_from(index).ok().and_then(|at| self.history.get(at));
+            found.copied().ok_or_else(|| PyErr::new(Exc::IndexError, "history index out of range"))
+        }
+    }
+}
+
+/// A frozen class with an instance dict; its setter takes `&self` and changes a `Cell`.
+pub struct Note {
+    level: Cell<i64>,
+}
+
+pyclass! {
+    mod note_glue;
+    /// A note with a level and free attributes.
+    class Note("pydemo.Note", dict, weakref) {
+        #[new]
+        fn new(level: i64 = 0) -> PyResult<Note> {
+            Ok(Note { level: Cell::new(level) })
+        }
+
+        #[getter]
+        fn level(&self) -> i64 {
+            self.level.get()
+        }
+
+        #[setter]
+        fn set_level(&self, level: i64) -> PyResult<()> {
+            if level < 0 {
+                return Err(PyErr::new(Exc::ValueError, "level must not be negative"));
+            }
+            self.level.set(level);
+            Ok(())
+        }
+    }
+}
+
+/// `count` items made by `item`; `MemoryError` for a count that cannot be allocated.
+fn ramp<T>(count: usize, item: impl Fn(usize) -> T) -> PyResult<Vec<T>> {
+    let mut items: Vec<T> = Vec::new();
+    items.try_reserve_exact(count)?;
+    for index in 0..count {
+        items.push(item(index));
+    }
+    Ok(items)
+}
+
+fn export<T: Exportable>(py: Python, count: usize, shape: &[usize], item: impl Fn(usize) -> T) -> PyResult<PyObject> {
+    NativeArray::from_vec(py, ramp(count, item)?, shape)
+}
+
+pyfunctions! {
+    mod counter_fns;
+
+    /// The sum of two counters' values (two shared borrows, also of one object).
+    fn counter_total(a: PyRef<Counter>, b: PyRef<Counter>) -> PyResult<i64> {
+        a.value.checked_add(b.value).ok_or_else(overflow)
+    }
+
+    /// Adds `by` to a counter through a `PyRefMut` argument.
+    fn counter_bump(counter: PyRefMut<Counter>, by: i64 = 1) -> PyResult<i64> {
+        let mut counter = counter;
+        counter.value = counter.value.checked_add(by).ok_or_else(overflow)?;
+        Ok(counter.value)
+    }
+
+    /// Swaps the values of two counters (the same counter twice is `RuntimeError`).
+    fn counter_swap(a: PyRefMut<Counter>, b: PyRefMut<Counter>) {
+        let (mut a, mut b) = (a, b);
+        std::mem::swap(&mut a.value, &mut b.value);
+    }
+
+    /// `class::payload` of a mutable class: refused.
+    fn counter_payload(counter: &PyObject) -> PyResult<i64> {
+        Ok(pyttle::class::payload::<Counter>(counter)?.value)
+    }
+
+    /// A `NativeArray` of `count` items of `dtype` (numpy's name) with values 0, 1, 2, .. in `shape`.
+    fn export_ramp(py: Python, dtype: &str, count: usize, shape: Vec<usize>) -> PyResult<PyObject> {
+        match dtype {
+            "float64" => export(py, count, &shape, |i| i as f64),
+            "float32" => export(py, count, &shape, |i| i as f32),
+            "int64" => export(py, count, &shape, |i| i as i64),
+            "int32" => export(py, count, &shape, |i| i as i32),
+            "int16" => export(py, count, &shape, |i| i as i16),
+            "int8" => export(py, count, &shape, |i| i as i8),
+            "uint64" => export(py, count, &shape, |i| i as u64),
+            "uint32" => export(py, count, &shape, |i| i as u32),
+            "uint16" => export(py, count, &shape, |i| i as u16),
+            "uint8" => export(py, count, &shape, |i| i as u8),
+            "bool" => export(py, count, &shape, |i| Bool8::new(i % 2 == 1)),
+            _ => Err(PyErr::new(Exc::ValueError, format!("unknown dtype {:?}", dtype))),
+        }
+    }
+
+    /// A rows x cols float64 grid whose item (r, c) is r * 1000 + c.
+    fn export_grid(py: Python, rows: usize, cols: usize) -> PyResult<PyObject> {
+        let count = rows.checked_mul(cols).ok_or_else(|| PyErr::new(Exc::OverflowError, "grid too large"))?;
+        let width = cols.max(1);
+        export(py, count, &[rows, cols], |i| ((i / width) * 1000 + i % width) as f64)
+    }
+
+    /// The exports counter of a `NativeArray`, read natively.
+    fn export_count(array: &PyObject) -> PyResult<i64> {
+        Ok(pyttle::class::payload::<NativeArray>(array)?.exports() as i64)
+    }
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    let _ = py;
+    counter_fns::register(module)?;
+    module.add_class::<Counter>()?;
+    module.add_class::<Note>()?;
+    Ok(())
+}

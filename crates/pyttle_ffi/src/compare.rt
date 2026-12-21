@@ -1,0 +1,54 @@
+//! `CompareOp`, the operator of a rich comparison; `pyttle::CompareOp` re-exports it.
+
+use std::ffi::c_int;
+
+/// The operator of a rich comparison.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CompareOp {
+    Lt,
+    Le,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+}
+
+impl CompareOp {
+    /// The operator of CPython's `op` argument (`Py_LT` ..); `None` for any other value.
+    pub fn from_raw(op: c_int) -> Option<CompareOp> {
+        match op {
+            crate::Py_LT => Some(CompareOp::Lt),
+            crate::Py_LE => Some(CompareOp::Le),
+            crate::Py_EQ => Some(CompareOp::Eq),
+            crate::Py_NE => Some(CompareOp::Ne),
+            crate::Py_GT => Some(CompareOp::Gt),
+            crate::Py_GE => Some(CompareOp::Ge),
+            _ => None,
+        }
+    }
+
+    /// CPython's code for the operator.
+    pub fn raw(self) -> c_int {
+        match self {
+            CompareOp::Lt => crate::Py_LT,
+            CompareOp::Le => crate::Py_LE,
+            CompareOp::Eq => crate::Py_EQ,
+            CompareOp::Ne => crate::Py_NE,
+            CompareOp::Gt => crate::Py_GT,
+            CompareOp::Ge => crate::Py_GE,
+        }
+    }
+
+    /// Applies the operator to an ordering (for classes whose values are totally ordered).
+    pub fn matches(self, ordering: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        match self {
+            CompareOp::Lt => ordering == Less,
+            CompareOp::Le => ordering != Greater,
+            CompareOp::Eq => ordering == Equal,
+            CompareOp::Ne => ordering != Equal,
+            CompareOp::Gt => ordering == Greater,
+            CompareOp::Ge => ordering != Less,
+        }
+    }
+}
