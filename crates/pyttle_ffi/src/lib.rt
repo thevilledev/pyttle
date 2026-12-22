@@ -119,6 +119,15 @@ pub struct PytlInstance {
     pub dict: *mut PyObject,
 }
 
+/// What `pytl_stack_enter` keeps for `pytl_stack_leave` (`PytlEntry` in pyshim.c); only the shim looks inside.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PytlEntry {
+    pub outer: [usize; 2],
+    pub known: *mut c_void,
+    pub state: *mut PyThreadState,
+}
+
 /// `basicsize` of every pyttle class.
 pub const INSTANCE_SIZE: c_int = 48;
 /// Offset of `PytlInstance::payload`: what a `Py_T_PYSSIZET` member that shows the payload address names.

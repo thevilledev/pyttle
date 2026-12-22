@@ -7,6 +7,7 @@ use crate::err::{Exc, PyErr, PyResult};
 use crate::ffi;
 use crate::object::PyObject;
 use crate::python::Python;
+use crate::stack;
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -140,6 +141,7 @@ pub unsafe fn payload_unchecked<'a, T: PyClass>(object: *mut ffi::PyObject) -> &
 /// # Safety
 /// `object` is an instance of `T`'s class (or a subclass) with no reference left.
 pub unsafe fn dealloc<T: PyClass>(object: *mut ffi::PyObject) {
+    let _stack = stack::known();
     let instance = object as *mut ffi::PytlInstance;
     // SAFETY: the caller's contract; CPython holds the GIL while it deallocates.
     unsafe {

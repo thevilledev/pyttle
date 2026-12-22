@@ -2,7 +2,7 @@
 """Builds, tests and audits Python extension crates (`kind = "pyext"` in rattle.toml) on either backend.
 
     tools/pyext.py build  NAME.. [--backend shadow|rattle] [--release]     -> build/py/<backend>/MODULE.abi3.so
-    tools/pyext.py test   NAME.. [--backend ..] [--release] [--checked] [--python PATH] [-- pytest args]
+    tools/pyext.py test   NAME.. [--backend ..] [--release] [--checked] [--python PATH].. [-- pytest args]
     tools/pyext.py abi    NAME.. [--backend ..]                            symbol audit of the built file
     tools/pyext.py check-macros NAME..                                     size of each binding-macro invocation
     (--dry-run on any of them prints the commands instead of running them)
@@ -20,8 +20,9 @@ test runs the crate's test_*.py files (in its folder and its tests/ folder, and 
 workspace), then the checks every extension gets: tests/py/test_abi.py, and tests/py/test_demo.py if the crate
 has a demo.py. Each file runs in its own process, with PYTHONPATH=build/py/<backend>. A file whose process dies
 of SIGILL or SIGTRAP is reported as a Rattle panic or stack overflow (how the Rattle runtime ends on either).
-The interpreter is --python, else $PYTHON_REF, else the one running this script; it needs pytest, and one that
-has none gets the pure-Python test packages of $PYTHON_REF or of the running interpreter (never numpy).
+The interpreter is --python, else $PYTHON_REF, else the one running this script. --python may be repeated: the same
+built file is then tested on each. An interpreter needs pytest, and one that has none gets the pure-Python test
+packages of $PYTHON_REF or of the running interpreter (never numpy).
 """
 
 import argparse
@@ -45,8 +46,10 @@ BINDING_MACROS = ("pyfunctions", "pyclass", "pymethods")
 # Symbols the abi audit accepts besides api.txt and the abi.txt files: the shims' own data and calls.
 SHIM_DATA = {"_Py_NoneStruct", "_Py_TrueStruct", "_Py_FalseStruct", "_Py_NotImplementedStruct", "_Py_EllipsisObject", "Py_Version"}
 SHIM_IMPORTS = {"PyModule_Create2", "PyType_GetSlot", "PyType_GenericAlloc", "PyErr_NoMemory", "PyEval_SaveThread",
-                "PyEval_RestoreThread", "Py_DecRef"}
-WEAK = {"Py_IsFinalizing", "_Py_IsFinalizing", "PyGILState_Check"}
+                "PyEval_RestoreThread", "Py_DecRef", "PyThreadState_Get", "PyInterpreterState_Get",
+                "PyInterpreterState_GetDict", "PySys_GetObject"}
+WEAK = {"Py_IsFinalizing", "_Py_IsFinalizing", "PyGILState_Check", "PyUnstable_ThreadState_SetStackProtection",
+        "PyUnstable_ThreadState_ResetStackProtection"}
 DATA_PATTERN = re.compile(r"PyExc_\w+|Py\w*_Type")
 PYTEST_PACKAGES = ["pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments", "py.py"]
 
@@ -154,7 +157,7 @@ def link_pyext(name, objects, out_dir, release, *, runner=None, rattle=None, wor
 
     `objects` are the crate objects in link order (or the one whole-program object of a release build);
     the result is `out_dir/MODULE.abi3.so`. `release` changes nothing here: the objects carry the level.
-    The image is relinked only when the import/export names or a C file change."""
+    The image is relinked only when the import/export names, the Python headers or a C file change."""
     workspace = workspace or Workspace()
     runner = runner or Runner(workspace.root)
     rattle = Path(rattle) if rattle else rb.default_rattle(workspace.root)
@@ -170,7 +173,7 @@ def link_pyext(name, objects, out_dir, release, *, runner=None, rattle=None, wor
     runner.run([rattle, "imports", "--crate-name", name, "--output", imports, *objects])
     symbols = "" if runner.dry_run else subprocess.run(["nm", "-P", imports], capture_output=True, text=True).stdout
     symbols = "\n".join(sorted(line.split()[0] for line in symbols.splitlines() if line.strip()))
-    current = symbols + "\n" + "\n".join(str(path) for path in csrc)
+    current = "\n".join([symbols, python_include(), *map(str, csrc)])
     fresh = not runner.dry_run and names.is_file() and names.read_text() == current and rb.up_to_date([image], csrc)
     if fresh:
         runner.note(f"image unchanged: {runner.show(image)}")
@@ -325,13 +328,15 @@ def check_macros(workspace, runner, args, name):
 # ---- test ------------------------------------------------------------------------------------------------
 
 
-def test_python(args):
-    """The interpreter that runs the tests: --python, else $PYTHON_REF, else this one."""
-    python = args.python or os.environ.get("PYTHON_REF") or sys.executable
-    found = shutil.which(python)
-    if not found:
-        raise BuildError(f"{'--python ' if args.python else 'PYTHON_REF='}{python} does not exist")
-    return found
+def test_pythons(args):
+    """The interpreters that run the tests: every --python, else $PYTHON_REF, else this one."""
+    pythons = []
+    for python in args.python or [os.environ.get("PYTHON_REF") or sys.executable]:
+        found = shutil.which(python)
+        if not found:
+            raise BuildError(f"{'--python ' if args.python else 'PYTHON_REF='}{python} does not exist")
+        pythons.append(found)
+    return pythons
 
 
 def pytest_site(workspace, python):
@@ -375,9 +380,17 @@ def test_files(workspace, name):
 
 def test(workspace, runner, args, name):
     pyext_spec(workspace, name)
-    python = test_python(args)
+    pythons = test_pythons(args)
     if not args.no_build:
         build(workspace, runner, args, name)
+    failed = [python for python in pythons if test_on(workspace, runner, args, name, python) != 0]
+    if len(pythons) > 1 and not runner.dry_run:
+        print(f"pyext test: {name}: ok on {len(pythons) - len(failed)} of {len(pythons)} interpreters"
+              + (f"; failed on {', '.join(failed)}" if failed else ""))
+    return 1 if failed else 0
+
+
+def test_on(workspace, runner, args, name, python):
     files = test_files(workspace, name)
     paths = [py_root(workspace.root) / args.backend, PLUGIN]
     site = None if runner.dry_run else pytest_site(workspace, python)
@@ -419,7 +432,8 @@ def main(argv=None):
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="print the commands instead of running them")
     parser.add_argument("--checked", action="store_true", help="test: run with PYTTLE_CHECKED=1")
-    parser.add_argument("--python", help="test: the interpreter (default: $PYTHON_REF, else this one)")
+    parser.add_argument("--python", action="append",
+                        help="test: an interpreter, may be repeated (default: $PYTHON_REF, else this one)")
     parser.add_argument("--no-build", action="store_true", help="test: use the file that is already built")
     parser.add_argument("--stack-size", type=int, help=f"rattle: link option (default: the manifest's `stack`, else {DEFAULT_STACK})")
     parser.add_argument("--foreign-stack", type=int, help=f"rattle: link option (default: `foreign_stack`, else {DEFAULT_FOREIGN_STACK})")

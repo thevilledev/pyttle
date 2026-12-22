@@ -131,8 +131,8 @@ RecursionError: maximum nesting depth of native calls exceeded (20)
 ```
 
 The guard matters on Python 3.11 with a high `sys.setrecursionlimit`; without it, such a chain overflows the
-stack at 7,000 to 11,000 levels. Python 3.12 and later stop at about 5,000 levels on their own. It does not
-protect against recursion inside your own native code.
+stack at 7,000 to 11,000 levels. Python 3.12 and 3.13 stop at about 5,000 levels on their own, 3.14 and later shortly
+before the stack is full. It does not protect against recursion inside your own native code.
 
 ## Not supported
 

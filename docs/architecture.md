@@ -13,7 +13,7 @@ crates/pyttle       args (binder)   conv   class   buffer   err   callback   mod
                          |
 crates/pyttle_ffi   api.rt: 134 imported C functions    consts.rt    struct layouts
                          |                                   |
-                    libpython (limited API)          csrc/pyshim.c: 14 C functions
+                    libpython (limited API)          csrc/pyshim.c: 17 C functions
 ```
 
 **`crates/pyttle_ffi`** is the raw layer. Only raw pointers, integers, floats and `extern "C" fn` pointers cross it.
@@ -59,6 +59,8 @@ Your functions are emitted unchanged. The entry point of `f` is another `f` insi
 - **GC slots** (`tp_traverse`), which call a function pointer that CPython passes in.
 - **Releasing the GIL at shutdown.** Before Python 3.14, a thread that asks for the GIL while the interpreter exits is
   ended with `pthread_exit`, which must not unwind through Rattle code. The shim parks such a thread.
+- **The stack, for Python 3.14 and later.** See [below](#the-stack-and-python-314).
+- **The check of the interpreter**, which must not read an object before it knows how objects are laid out.
 
 ## The list of C functions
 
@@ -72,13 +74,32 @@ extension with C code of its own lists that code's imports in an `abi.txt` besid
 
 ## One file for several Pythons
 
-Everything stays inside the limited API of CPython 3.11 (`Py_LIMITED_API 0x030B0000`), so one `.abi3.so` runs on 3.11,
-3.12 and 3.13. 3.11 is the oldest version whose limited API has the buffer protocol.
+Everything stays inside the limited API of CPython 3.11 (`Py_LIMITED_API 0x030B0000`), so one `.abi3.so` runs on 3.11
+to 3.15. 3.11 is the oldest version whose limited API has the buffer protocol.
 
 The init function checks the interpreter before anything else. It refuses versions before 3.11 and the free-threaded
-build. The Rattle build also refuses 3.14 and later, whose stack checks have not been tested with a module that runs
-on a stack of its own; `PYTTLE_ALLOW_NEWER=1` overrides that. The rustc build does not refuse them, but they are
-untested too.
+build (3.15 has a stable ABI for that one, `abi3t`, which pyttle does not target). The Rattle build also refuses
+
+- 3.14.0, for the reason below;
+- 3.16 and later, since it depends on how CPython checks the stack; `PYTTLE_ALLOW_NEWER=1` overrides that. The rustc
+  build does not refuse them, but they are untested too.
+
+### The stack and Python 3.14
+
+Up to 3.13, CPython counts nested C calls. From 3.14 on it compares the stack pointer with limits that it keeps for each
+thread. Close to them it raises `RecursionError`; below them it also puts off the deallocation of containers, which it
+does to free long chains without recursion. A Rattle build runs on a stack of its own, and so does the C code that it
+calls. There the limits of the thread's stack mean nothing: a deep recursion would overflow the module's stack, and
+containers would not be freed until much later.
+
+So each entry point tells CPython about the stack it is on (`PyUnstable_ThreadState_SetStackProtection`) and undoes
+that when it returns. `stack::known()` does both; `callback::enter()`, with which every generated entry point begins,
+contains it. It costs about 20 ns per call from Python. A nested call finds its stack known and does nothing. Several
+pyttle modules can call each other through Python: they share the record of what CPython knows, one per thread.
+
+CPython has these functions since 3.14.1. They are not in the limited API, so the shim imports them weakly, and nothing
+changes for 3.11 to 3.13. 3.14.0 would end the process with a report of a stack overflow, so the Rattle build refuses
+it.
 
 ## Classes
 
@@ -119,9 +140,9 @@ The macros need more than the compiler's default limits for macro expansion, so 
 |---|---|---|
 | A panic | SIGILL, status 132 | SIGABRT, status 134 |
 | The stack | the module's own, 16 MiB with 4 MiB of it for C code; overflow is SIGTRAP, status 133 | the thread's C stack; overflow is SIGSEGV |
-| Calls from Python | 10 to 15 ns more per call, for the switch of stacks | |
+| Calls from Python | 10 to 15 ns more per call, for the switch of stacks; 20 ns more again on Python 3.14 and later | |
 | `sin`, `exp`, `powf`, .. | Rattle's own functions; the last bit may differ from the C library's | the C library's |
-| Python 3.14 and later | refused at import | not refused, untested |
+| Python 3.14.0; 3.16 and later | refused at import | not refused; 3.16 is untested |
 | `size_of_val(slice)` | not accepted; write `len * size_of::<T>()` | |
 | `Box<str>` (`into_boxed_str`) | does not exist; use `String::leak` | |
 | overriding `Iterator::fold`, `Clone::clone_from`, `PartialEq::ne`, .. | not accepted: they are `final` in Rattle's library | |

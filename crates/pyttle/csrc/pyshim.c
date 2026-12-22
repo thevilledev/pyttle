@@ -7,7 +7,9 @@
 #if PY_VERSION_HEX < 0x030C0000
 #include <structmember.h>   /* PyMemberDef; Python.h has it from 3.12 on */
 #endif
+#include <pthread.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -197,6 +199,109 @@ extern int PyGILState_Check(void) __attribute__((weak));   /* exported, but not 
 
 int pytl_gil_check(void) { return PyGILState_Check ? PyGILState_Check() : 1; }
 
+/* ---- the C stack, as CPython 3.14 and later see it (Rattle build only) ----
+ * From 3.14 on, CPython compares the stack pointer with limits it keeps per thread: below them it raises
+ * RecursionError, and puts off the deallocation of containers. Rattle code entered from C, and the C code it calls,
+ * run on a stack of the module's own, for which those limits mean nothing: a deep recursion would overflow it, and
+ * containers would pile up. So every entry point tells CPython about its stack, and undoes that on the way out.
+ * The functions for it are not in the limited API; 3.14.0 does not have them. */
+extern int PyUnstable_ThreadState_SetStackProtection(PyThreadState *, void *, size_t) __attribute__((weak));
+extern void PyUnstable_ThreadState_ResetStackProtection(PyThreadState *) __attribute__((weak));
+
+/* Kept free above the stack's limit, for the frames of an entry point that CPython calls just before its own limit: a
+ * quarter of the stack, at most this much. */
+#define PYTL_STACK_ROOM ((uintptr_t)256 * 1024)
+/* The least that CPython can be told about: 48 KiB, twice that in a debug build. */
+#define PYTL_STACK_LEAST ((uintptr_t)96 * 1024)
+#define PYTL_STACK_KEY "pyttle.stack_key.v1"
+
+/* The stack that CPython knows about on this thread, for every pyttle module of the process: one may be called from
+ * Python code that runs on the stack of another. Both are 0 on the thread's own stack. */
+typedef struct {
+    uintptr_t base;
+    uintptr_t top;
+} PytlStack;
+
+/* What an entry point keeps between pytl_stack_enter and pytl_stack_leave. */
+typedef struct {
+    PytlStack outer;   /* what CPython knew before */
+    PytlStack *known;
+    PyThreadState *state;
+} PytlEntry;
+_Static_assert(sizeof(PytlEntry) == 32, "PytlEntry");
+
+static pthread_key_t pytl_stack_key;
+static int pytl_stack_ready;
+
+/* 0, or -1 with an exception set. */
+static int pytl_stack_init(void) {
+    if (pytl_stack_ready) return 0;
+    PyObject *shared = PyInterpreterState_GetDict(PyInterpreterState_Get());   /* borrowed */
+    PyObject *name = PyUnicode_InternFromString(PYTL_STACK_KEY);
+    if (shared == NULL || name == NULL) goto fail;
+    PyObject *number = PyDict_GetItemWithError(shared, name);   /* borrowed */
+    if (number != NULL) {
+        pytl_stack_key = (pthread_key_t)PyLong_AsLong(number);
+    } else if (!PyErr_Occurred()) {
+        if (pthread_key_create(&pytl_stack_key, free) != 0) {
+            PyErr_NoMemory();
+        } else if ((number = PyLong_FromSsize_t((Py_ssize_t)pytl_stack_key)) != NULL) {
+            PyDict_SetItem(shared, name, number);
+            Py_DecRef(number);
+        }
+    }
+    if (PyErr_Occurred()) goto fail;
+    Py_DecRef(name);
+    pytl_stack_ready = 1;
+    return 0;
+fail:
+    Py_DecRef(name);
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_SystemError, "pyttle: no interpreter dict");
+    return -1;
+}
+
+/* `limit` is the lowest address that Rattle code may use of the stack we are on. */
+__attribute__((visibility("hidden"), used)) int pytl_stack_enter_at(PytlEntry *entry, uintptr_t limit) {
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    PytlStack *known = pthread_getspecific(pytl_stack_key);
+    if (known != NULL && known->base <= here && here < known->top) return 0;   /* a nested call on the same stack */
+    if (known == NULL) {
+        known = calloc(1, sizeof(PytlStack));
+        if (known == NULL || pthread_setspecific(pytl_stack_key, known) != 0) {
+            free(known);
+            return 0;
+        }
+    }
+    uintptr_t left = here > limit ? here - limit : 0;
+    uintptr_t room = left / 4 < PYTL_STACK_ROOM ? left / 4 : PYTL_STACK_ROOM;
+    if (left - room < PYTL_STACK_LEAST) return 0;   /* a tiny `stack` in rattle.toml, or the end of one */
+    entry->outer = *known;
+    entry->known = known;
+    entry->state = PyThreadState_Get();
+    known->base = limit + room;
+    known->top = here;
+    PyUnstable_ThreadState_SetStackProtection(entry->state, (void *)known->base, known->top - known->base);
+    return 1;
+}
+
+/* Called first by an entry point of the Rattle build, with the GIL: 1 if CPython did not know the stack we are on, and
+ * then `pytl_stack_leave` must follow with the same `entry`. Rattle code keeps its stack's limit in r15, which its
+ * calls to C leave as it is; so this passes r15 on before a compiler may use it for something else. */
+__attribute__((naked)) int pytl_stack_enter(PytlEntry *entry __attribute__((unused))) {
+    __asm__("movq %r15, %rsi\n\tjmp pytl_stack_enter_at");
+}
+
+void pytl_stack_leave(const PytlEntry *entry) {
+    PytlStack outer = entry->outer;
+    *entry->known = outer;
+    if (outer.top != 0) {
+        PyUnstable_ThreadState_SetStackProtection(entry->state, (void *)outer.base, outer.top - outer.base);
+    } else {
+        PyUnstable_ThreadState_ResetStackProtection(entry->state);
+    }
+}
+
+/* ---- the interpreters that a module runs on ---- */
 /* 0: running interpreter's version, 1: version of the headers, 2: sizeof(PyObject) */
 unsigned long pytl_abi(int which) {
     switch (which) {
@@ -211,4 +316,45 @@ unsigned long pytl_abi(int which) {
 int pytl_env_flag(const char *name) {
     const char *value = getenv(name);
     return value != NULL && value[0] != '\0' && strcmp(value, "0") != 0;
+}
+
+/* Raises ImportError. CPython would make the exception by a call that checks the stack, which ends the process on the
+ * versions refused for that; so this makes it by hand. */
+static int pytl_refuse(const char *message) {
+    PyTypeObject *type = (PyTypeObject *)PyExc_ImportError;
+    newfunc create = (newfunc)PyType_GetSlot(type, Py_tp_new);
+    initproc init = (initproc)PyType_GetSlot(type, Py_tp_init);
+    PyObject *text = PyUnicode_FromStringAndSize(message, (Py_ssize_t)strlen(message));
+    PyObject *arguments = PyTuple_New(1);
+    if (text != NULL && arguments != NULL) {
+        PyTuple_SetItem(arguments, 0, text);   /* takes `text` */
+        PyObject *error = create(type, arguments, NULL);
+        if (error != NULL && init(error, arguments, NULL) == 0) PyErr_SetObject(PyExc_ImportError, error);
+        Py_DecRef(error);
+    }
+    Py_DecRef(arguments);
+    return -1;
+}
+
+/* The first thing a module's init function calls. `own_stack` is 1 in the Rattle build. Returns 0, or 1 if every entry
+ * point has to call pytl_stack_enter, or -1 with an exception set, and then nothing else may be called: the
+ * interpreter may have another object header than the one compiled in here, so this uses functions only. */
+int pytl_check_interpreter(int own_stack) {
+    if (Py_Version < 0x030B0000) return pytl_refuse("pyttle needs CPython 3.11 or later");
+    PyObject *flags = PySys_GetObject("abiflags");   /* borrowed */
+    const char *text = flags == NULL ? NULL : PyUnicode_AsUTF8AndSize(flags, NULL);
+    if (text == NULL) PyErr_Clear();
+    if (text != NULL && strchr(text, 't') != NULL) {
+        return pytl_refuse("pyttle does not support the free-threaded build");
+    }
+    if (!own_stack || Py_Version < 0x030E0000) return 0;
+    if (Py_Version >= 0x03100000 && !pytl_env_flag("PYTTLE_ALLOW_NEWER")) {
+        return pytl_refuse("pyttle: CPython 3.16 and later are not yet supported by the Rattle build "
+                           "(PYTTLE_ALLOW_NEWER=1 overrides)");
+    }
+    if (!PyUnstable_ThreadState_SetStackProtection || !PyUnstable_ThreadState_ResetStackProtection) {
+        return pytl_refuse("pyttle: the Rattle build needs CPython 3.14.1 or later; 3.14.0 takes its stack for an "
+                           "overflow");
+    }
+    return pytl_stack_init() < 0 ? -1 : 1;
 }

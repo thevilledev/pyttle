@@ -66,7 +66,7 @@ def test_driver_runs_each_file_and_test_abi(workspace, built_fx):
     assert "tests/py/fx/test_fx.py: ok" in result.stdout
     assert "tests/py/test_abi.py: ok" in result.stdout  # this repository's: every extension gets it
     assert "2 of 2 files passed" in result.stdout
-    others = sum(shutil.which(f"python{version}") is not None for version in ("3.11", "3.12"))
+    others = sum(shutil.which(f"python{version}") is not None for version in ("3.11", "3.12", "3.13", "3.14", "3.15"))
     assert f"{4 + others} passed" in result.stdout  # test_abi.py: skipped only for an interpreter that is missing
 
 
@@ -101,6 +101,19 @@ def test_driver_on_python_311_without_pytest(workspace, built_fx):
         pytest.skip("no python3.11")
     result = workspace.tool("pyext.py", "test", "fx", "--no-build", "--python", "python3.11", check=True)
     assert f"{python}): 2 of 2 files passed" in result.stdout
+
+
+def test_driver_on_several_interpreters(workspace, built_fx):
+    other = workspace.root / "build" / "tmp" / "other-python"
+    other.parent.mkdir(parents=True, exist_ok=True)
+    other.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
+    other.chmod(0o755)
+    result = workspace.tool("pyext.py", "test", "fx", "--no-build", "--python", sys.executable, "--python", other, check=True)
+    assert f"{sys.executable}): 2 of 2 files passed" in result.stdout and f"{other}): 2 of 2 files passed" in result.stdout
+    other.write_text("#!/bin/sh\nexit 3\n")
+    result = workspace.tool("pyext.py", "test", "fx", "--no-build", "--python", other, "--python", sys.executable, check=False)
+    assert result.returncode == 1 and "0 of 2 files passed" in result.stdout and "2 of 2 files passed" in result.stdout
+    assert f"failed on {other}" in result.stdout
 
 
 def test_driver_takes_the_interpreter_from_python_ref(workspace, tmp_path):

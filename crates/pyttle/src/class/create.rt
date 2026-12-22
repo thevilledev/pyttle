@@ -6,6 +6,7 @@ use crate::ffi;
 use crate::names;
 use crate::object::PyObject;
 use crate::python::Python;
+use crate::stack;
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr::null_mut;
 
@@ -147,11 +148,13 @@ fn offset_member(name: &'static CStr, offset: isize) -> ffi::PyMemberDef {
 }
 
 extern "C" fn dict_get(object: *mut ffi::PyObject, closure: *mut c_void) -> *mut ffi::PyObject {
+    let _stack = stack::known();
     // SAFETY: CPython calls a getter with the GIL, for a live instance of a class with an instance dict.
     unsafe { ffi::PyObject_GenericGetDict(object, closure) }
 }
 
 extern "C" fn dict_set(object: *mut ffi::PyObject, value: *mut ffi::PyObject, closure: *mut c_void) -> c_int {
+    let _stack = stack::known();
     // SAFETY: as above; CPython refuses a deletion or a value that is not a dict.
     unsafe { ffi::PyObject_GenericSetDict(object, value, closure) }
 }

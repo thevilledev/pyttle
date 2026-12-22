@@ -1,10 +1,14 @@
 """Module facts: import, docstrings, constants, submodules, a second module of the same
-shared object, functions made by hand with module::raw_function."""
+shared object, functions made by hand with module::raw_function, refused interpreters."""
 
 import importlib
 import importlib.machinery
 import importlib.util
+import os
+import shutil
+import subprocess
 import sys
+import textwrap
 
 import pytest
 
@@ -15,6 +19,28 @@ def test_import_facts():
     assert pydemo.__name__ == "pydemo"
     assert pydemo.__doc__ == "The pyttle demo module."
     assert pydemo.__file__.endswith(".abi3.so")
+
+
+@pytest.mark.parametrize("version", ["3.13t", "3.14t", "3.15t"])
+def test_free_threaded_builds_are_refused(version):
+    python = shutil.which(f"python{version}")
+    if python is None:
+        pytest.skip(f"python{version} is not installed")
+    # Through the loader, since 3.15t does not even look at an .abi3.so. Its objects have another header, so the module
+    # has to notice before it reads one.
+    script = textwrap.dedent("""
+        import importlib.machinery, importlib.util, sys
+        loader = importlib.machinery.ExtensionFileLoader("pydemo", sys.argv[1])
+        try:
+            importlib.util.module_from_spec(importlib.util.spec_from_loader("pydemo", loader))
+        except ImportError as error:
+            print(type(error).__name__, error)
+    """)
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    env["PYTTLE_ALLOW_NEWER"] = "1"
+    result = subprocess.run([python, "-c", script, pydemo.__file__], env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, (result.returncode, result.stderr[-2000:])
+    assert result.stdout.strip() == "ImportError pyttle does not support the free-threaded build"
 
 
 def test_constants():

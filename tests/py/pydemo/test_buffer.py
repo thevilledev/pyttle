@@ -213,14 +213,18 @@ def test_object_arrays_out():
     np = numpy()
     objects = np.empty(4, dtype=object)
     before = sys.getrefcount(None)
-    assert pydemo.fill_points(objects) == 4
+    filled = pydemo.fill_points(objects)
+    after = sys.getrefcount(None)  # before any assert: pytest's rewritten ones leave None in hidden variables
+    assert filled == 4
     if sys.version_info < (3, 12):  # None is immortal from 3.12 on
-        assert sys.getrefcount(None) == before - 4
+        assert after == before - 4
     assert all(type(point) is Point for point in objects) and objects[3].x == 3.0
     first = objects[0]
-    assert sys.getrefcount(first) == 3  # the array, `first` and the argument of getrefcount
+    alone = object()
+    one = sys.getrefcount(alone)  # of an object that only a local variable names: 2, or 1 where CPython borrows it (3.14)
+    assert sys.getrefcount(first) == one + 1  # `first` and the array
     pydemo.fill_points(objects)  # the old Points are released
-    assert sys.getrefcount(first) == 2 and objects[0] is not first
+    assert sys.getrefcount(first) == one and objects[0] is not first
     nulls = np.empty(2, dtype=object)
     ctypes.memset(nulls.ctypes.data, 0, nulls.nbytes)
     assert pydemo.fill_points(nulls) == 2 and nulls[1].y == 1.0

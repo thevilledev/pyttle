@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 //! pyttle: CPython bindings for Rattle, on the limited API of CPython 3.11 (one `.abi3.so` runs on
-//! 3.11 to 3.13).
+//! 3.11 to 3.15).
 //!
 //! Layers, bottom up: `ffi` (the imported C-API functions, the C shim `csrc/pyshim.c`, struct mirrors);
 //! `Python`, `PyObject` and the typed wrappers (owned and borrowed references); `PyErr` and the exception
@@ -23,6 +23,7 @@ pub mod module;
 pub mod names;
 pub mod object;
 pub mod python;
+pub mod stack;
 pub mod types;
 
 pub use buffer::{Bool8, Dtype, Element, Exportable, NativeArray, ObjectSlot, PyBuffer, PyBufferMut, RawBuffer};

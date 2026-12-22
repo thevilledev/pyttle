@@ -182,7 +182,8 @@ impl ClassSpec {
         self.members.push(ffi::PyMemberDef { name: c_name, type_code, offset, flags, doc: c_doc });
     }
 
-    /// An extra slot; `pfunc` comes from one of the `ffi::fn_*` imports.
+    /// An extra slot; `pfunc` comes from one of the `ffi::fn_*` imports. A slot function that uses Python holds
+    /// `stack::known()` while it runs, or `callback::enter()`, which also counts the nesting.
     pub fn slot(&mut self, slot: c_int, pfunc: *mut c_void) {
         self.slots.push(ffi::PyType_Slot { slot, pfunc });
     }

@@ -255,6 +255,7 @@ extern "C" fn float_array_dealloc(object: *mut ffi::PyObject) {
 }
 
 extern "C" fn float_array_getbuffer(object: *mut ffi::PyObject, view: *mut ffi::Py_buffer, flags: c_int) -> c_int {
+    let _stack = pyttle::stack::known();
     // SAFETY: CPython holds the GIL while it asks for a buffer.
     let py = unsafe { Python::assume_gil_acquired() };
     // SAFETY: `object` is the live exporter.
