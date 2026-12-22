@@ -1,0 +1,119 @@
+//! `PyShared`: a reference to a Python object for places that several threads can reach.
+
+use crate::conv::{FromPyObject, IntoPyObject};
+use crate::err::PyResult;
+use crate::ffi;
+use crate::object::PyObject;
+use crate::python::Python;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+/// An owned reference that may be kept where any thread can get at it: in the value of a class, in a `Mutex`, in a
+/// static. It is `Send` and `Sync`, unlike `PyObject`, because it does nothing by itself: the object comes out only
+/// for a thread that shows its token (`get`), so only while that thread is attached to the interpreter.
+///
+/// It may be dropped anywhere, also inside `allow_threads` or on a thread of your own. There the reference count
+/// cannot be touched, so the object is released a little later: at the end of the next `allow_threads`, or when the
+/// next `PyShared` is made or dropped by an attached thread.
+///
+/// The garbage collector does not look inside: a cycle through it is never freed (as with `PyObject` in a value).
+pub struct PyShared {
+    pointer: *mut ffi::PyObject,
+}
+
+// SAFETY: the pointer owns one strong reference. The object is only reached with a `Python` token, which exists only on
+// an attached thread, where CPython lets any thread use any object; `drop` checks for itself.
+unsafe impl Send for PyShared {}
+// SAFETY: as above; `&PyShared` gives no more than `PyShared` does.
+unsafe impl Sync for PyShared {}
+
+impl PyShared {
+    pub fn new(object: PyObject) -> PyShared {
+        release_dropped(object.py());
+        PyShared { pointer: object.into_ptr() }
+    }
+
+    /// The object, for as long as this reference is borrowed.
+    pub fn get(&self, py: Python) -> &PyObject {
+        let _ = py;
+        // SAFETY: a live object that `self` keeps alive; the token says that the thread is attached.
+        unsafe { PyObject::borrowed(&self.pointer) }
+    }
+
+    /// Another reference to the same object.
+    pub fn clone_ref(&self, py: Python) -> PyShared {
+        PyShared { pointer: self.get(py).clone().into_ptr() }
+    }
+
+    /// The reference as an ordinary one.
+    pub fn into_object(self, py: Python) -> PyObject {
+        let _ = py;
+        let pointer = self.pointer;
+        std::mem::forget(self);
+        // SAFETY: the pointer owns a reference, which moves into the result.
+        unsafe { PyObject::from_owned_ptr_or_opt(pointer) }.unwrap_or_else(|| py.none())
+    }
+}
+
+impl Drop for PyShared {
+    fn drop(&mut self) {
+        if ffi::pytl_attached() == 1 {
+            // SAFETY: the thread is attached, and the pointer owns a reference.
+            unsafe { ffi::Py_DecRef(self.pointer) };
+            return;
+        }
+        DROPPED.lock().unwrap_or_else(PoisonError::into_inner).push(Dropped(self.pointer));
+        WAITING.store(true, Ordering::Release);
+    }
+}
+
+/// A reference that nobody holds any more but whose object was not told.
+struct Dropped(*mut ffi::PyObject);
+// SAFETY: only carried from one thread to another, under the lock.
+unsafe impl Send for Dropped {}
+
+static DROPPED: Mutex<Vec<Dropped>> = Mutex::new(Vec::new());
+/// True while `DROPPED` may hold something.
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Releases what was dropped by detached threads.
+pub(crate) fn release_dropped(py: Python) {
+    let _ = py;
+    if !WAITING.load(Ordering::Relaxed) || !WAITING.swap(false, Ordering::Acquire) {
+        return;
+    }
+    // Taken out first: releasing an object may run Python code, which may come here again.
+    let dropped = std::mem::take(&mut *DROPPED.lock().unwrap_or_else(PoisonError::into_inner));
+    for object in dropped {
+        // SAFETY: the token says that the thread is attached; the entry owns a reference.
+        unsafe { ffi::Py_DecRef(object.0) };
+    }
+}
+
+impl From<PyObject> for PyShared {
+    fn from(object: PyObject) -> PyShared {
+        PyShared::new(object)
+    }
+}
+
+impl<'a> FromPyObject<'a> for PyShared {
+    fn extract(object: &'a PyObject) -> PyResult<PyShared> {
+        Ok(PyShared::new(object.clone()))
+    }
+}
+
+impl IntoPyObject for PyShared {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        Ok(self.into_object(py))
+    }
+}
+
+impl IntoPyObject for &PyShared {
+    fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
+        Ok(self.get(py).clone())
+    }
+}
+
+crate::impl_py_return!(PyShared, &PyShared);
+crate::impl_list_item!(PyShared, &PyShared);
+crate::__pyt_seq_item!(PyShared);

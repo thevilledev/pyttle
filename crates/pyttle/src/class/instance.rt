@@ -26,13 +26,13 @@ pub unsafe fn new_instance<T: PyClass>(py: Python, ty: *mut ffi::PyTypeObject, v
     // SAFETY: a subtype of a pyttle class, so its instances have the PytlInstance layout; the memory is
     // zeroed, or the result is null with an error set (then `value` is simply dropped).
     let object = unsafe { PyObject::from_owned_ptr_or_err(py, ffi::pytl_instance_alloc(ty))? };
-    let instance = object.as_ptr() as *mut ffi::PytlInstance;
-    // SAFETY: a fresh instance of the right layout, not yet visible to any other code.
+    // SAFETY: a fresh instance of the right layout, whose value nobody else uses yet.
     unsafe {
-        if checked::on() && (!(*instance).payload.is_null() || object.type_ptr() != ty) {
+        let instance = ffi::instance_of(object.as_ptr(), base);
+        if checked::on() && (!ffi::payload(instance).is_null() || object.type_ptr() != ty) {
             return Err(PyErr::new(Exc::SystemError, "pyttle: tp_alloc returned an instance that is not blank"));
         }
-        (*instance).payload = Box::into_raw(Box::new(value)) as *mut c_void;
+        ffi::set_payload(instance, Box::into_raw(Box::new(value)) as *mut c_void);
     }
     Ok(object)
 }
@@ -69,15 +69,19 @@ pub fn payload<'a, T: PyClass>(object: &'a PyObject) -> PyResult<&'a T> {
     }
     // SAFETY: the box of an instance of T's class holds a T; it lives until the instance is deallocated,
     // which cannot happen while `object` is borrowed. Nothing hands out `&mut T` for a frozen class.
-    Ok(unsafe { &*((*instance).payload as *const T) })
+    Ok(unsafe { &*(ffi::payload(instance) as *const T) })
 }
 
 /// A shared borrow of the value, counted in the instance's borrow flag until the guard is dropped:
 /// `RuntimeError: already mutably borrowed` while a `borrow_mut` guard exists. Works for every class (the
-/// flag of a frozen class is never exclusive).
+/// flag of a frozen class is never exclusive; `abi3t` leaves it alone).
 pub fn borrow<'a, T: PyClass>(object: &'a PyObject) -> PyResult<PyRef<'a, T>> {
     let instance = initialized::<T>(object)?;
-    // SAFETY: an initialized instance of T's class, alive while `object` is borrowed; the GIL is held.
+    if ffi::FREE_THREADED && !T::type_cell().is_mutable() {
+        // SAFETY: as below; `borrow_mut` refuses a class that is not mutable.
+        return Ok(unsafe { PyRef::uncounted(instance) });
+    }
+    // SAFETY: an initialized instance of T's class, alive while `object` is borrowed; the thread is attached.
     unsafe { PyRef::acquire(instance) }.ok_or_else(|| PyErr::new(Exc::RuntimeError, "already mutably borrowed"))
 }
 
@@ -104,9 +108,12 @@ fn initialized<T: PyClass>(object: &PyObject) -> PyResult<*mut ffi::PytlInstance
     if !is_instance::<T>(object) {
         return Err(PyErr::new(Exc::TypeError, format!("wrong type: {}", object.qualified_type_name())));
     }
-    let instance = object.as_ptr() as *mut ffi::PytlInstance;
-    // SAFETY: an instance of a pyttle class, which has the PytlInstance layout.
-    if unsafe { (*instance).payload }.is_null() {
+    // SAFETY: an instance of T's class, which has the PytlInstance layout.
+    let (instance, value) = unsafe {
+        let instance = ffi::instance_of(object.as_ptr(), T::type_cell().get());
+        (instance, ffi::payload(instance))
+    };
+    if value.is_null() {
         return Err(PyErr::new(Exc::RuntimeError, "object is not initialized"));
     }
     Ok(instance)
@@ -130,7 +137,7 @@ impl<'a, T: MutableClass> FromPyObject<'a> for PyRefMut<'a, T> {
 /// `object` is a live instance of `T`'s class or of a subclass, initialized, and stays alive for `'a`.
 pub unsafe fn payload_unchecked<'a, T: PyClass>(object: *mut ffi::PyObject) -> &'a T {
     // SAFETY: the caller's contract.
-    unsafe { &*((*(object as *mut ffi::PytlInstance)).payload as *const T) }
+    unsafe { &*(ffi::payload(ffi::instance_of(object, T::type_cell().get())) as *const T) }
 }
 
 /// `tp_dealloc` of every class: untracks a GC instance (classes with `dict`), clears weak references, drops the
@@ -142,19 +149,20 @@ pub unsafe fn payload_unchecked<'a, T: PyClass>(object: *mut ffi::PyObject) -> &
 /// `object` is an instance of `T`'s class (or a subclass) with no reference left.
 pub unsafe fn dealloc<T: PyClass>(object: *mut ffi::PyObject) {
     let _stack = stack::known();
-    let instance = object as *mut ffi::PytlInstance;
-    // SAFETY: the caller's contract; CPython holds the GIL while it deallocates.
+    // SAFETY: the caller's contract; CPython deallocates on an attached thread. Without a reference no other thread can
+    // reach the instance, and the one that dropped the last reference has seen all that others wrote.
     unsafe {
+        let instance = ffi::instance_of(object, T::type_cell().get());
         // Dropping the value or the dict may run Python code and a collection, which must not traverse a half
         // torn-down instance. Untracking an untracked object does nothing.
-        if ffi::PyType_GetFlags((*object).ob_type) & (ffi::Py_TPFLAGS_HAVE_GC as ffi::c_ulong) != 0 {
+        if ffi::PyType_GetFlags(ffi::type_of(object)) & (ffi::Py_TPFLAGS_HAVE_GC as ffi::c_ulong) != 0 {
             ffi::PyObject_GC_UnTrack(object as *mut ffi::c_void);
         }
         if !(*instance).weaklist.is_null() {
             ffi::PyObject_ClearWeakRefs(object);
         }
-        let value = (*instance).payload as *mut T;
-        (*instance).payload = null_mut();
+        let value = ffi::payload(instance) as *mut T;
+        ffi::set_payload(instance, null_mut());
         if !value.is_null() {
             drop(Box::from_raw(value));
         }

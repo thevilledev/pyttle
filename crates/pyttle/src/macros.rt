@@ -10,14 +10,19 @@
 
 mod class;
 
-/// `pymodule!(PyInit_name, "name", "doc", init_function);`
+/// `pymodule!(PyInit_name, "name", "doc", init_function);` or
+/// `pymodule!(PyInit_name, "name", "doc", init_function, gil_used = true);`
+///
+/// `gil_used` matters on free-threaded Python (the `abi3t` flavor). With `false`, which is the default, the module says
+/// that it works without the GIL. With `true`, Python turns the GIL on when it imports the module, and warns.
+/// `tools/pyext.py` insists on an explicit choice for a crate with `unsafe` code or C files, which no compiler checks.
 #[macro_export]
 macro_rules! pymodule {
-    ($init:ident, $name:literal, $doc:literal, $fill:path) => {
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $init() -> *mut $crate::ffi::PyObject {
-            $crate::module::init(concat!($name, "\0"), concat!($doc, "\0"), $fill)
-        }
+    ($init:ident, $name:literal, $doc:literal, $fill:path $(,)?) => {
+        $crate::__pyt_module_entry!($init, $name, $doc, $fill, false);
+    };
+    ($init:ident, $name:literal, $doc:literal, $fill:path, gil_used = $gil_used:literal $(,)?) => {
+        $crate::__pyt_module_entry!($init, $name, $doc, $fill, $gil_used);
     };
 }
 
@@ -98,13 +103,13 @@ macro_rules! __pyt_signed {
     };
 }
 
-/// The first lines of every trampoline: the GIL token and its place in the re-entrancy depth count
+/// The first lines of every trampoline: the token `py` and its place in the re-entrancy depth count
 /// (`RecursionError` past the limit, returned through `$fail`).
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __pyt_enter {
     ($py:ident $entry:ident $fail:expr) => {
-        // SAFETY: CPython holds the GIL while it calls a builtin function, method or slot.
+        // SAFETY: CPython calls a builtin function, method or slot on an attached thread.
         let $py = unsafe { $crate::Python::assume_gil_acquired() };
         let $entry = match $crate::callback::enter() {
             Ok(__pyt_entry) => __pyt_entry,

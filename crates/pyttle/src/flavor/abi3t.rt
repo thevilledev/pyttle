@@ -1,0 +1,99 @@
+#![dialect(Rust)]
+//! The `abi3t` flavor: the module is described by slots (PEP 793), which say whether it needs the GIL, and is filled by
+//! its exec function.
+
+use crate::err::PyResult;
+use crate::ffi;
+use crate::module;
+use crate::names;
+use crate::object::PyObject;
+use crate::python::Python;
+use crate::stack;
+use crate::types::{ObjCell, PyDict, PyModule};
+use std::ffi::{c_int, c_void};
+use std::ptr::null_mut;
+
+/// The function that CPython calls to import the module: `PyModExport_NAME`. `PyInit_NAME` exists too, for versions that
+/// know only that, and raises an ImportError that says so.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_module_entry {
+    ($init:ident, $name:literal, $doc:literal, $fill:path, $gil_used:literal) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $init() -> *mut $crate::ffi::PyObject {
+            $crate::module::refuse_init()
+        }
+
+        const _: () = {
+            static __PYT_FILLED: $crate::ObjCell = $crate::ObjCell::new();
+
+            extern "C" fn __pyt_exec(__pyt_module: *mut $crate::ffi::PyObject) -> $crate::ffi::c_int {
+                $crate::module::exec(__pyt_module, &__PYT_FILLED, $fill)
+            }
+
+            #[unsafe(export_name = concat!("PyModExport_", $name))]
+            pub extern "C" fn __pyt_export() -> *mut $crate::ffi::c_void {
+                $crate::module::export(concat!($name, "\0"), concat!($doc, "\0"), __pyt_exec, $gil_used)
+            }
+        };
+    };
+}
+
+/// The body of `PyModExport_<name>`: checks the interpreter and returns the slots that describe the module, or NULL
+/// with an exception set. Any number of threads may be in here.
+pub fn export(name: &'static str, doc: &'static str, exec: ffi::modexecfunc, gil_used: bool) -> *mut c_void {
+    // SAFETY: CPython calls the export hook on an attached thread.
+    let py = unsafe { Python::assume_gil_acquired() };
+    if !stack::check_interpreter(py) {
+        return null_mut();
+    }
+    let _stack = stack::known();
+    match slots(name, doc, exec, gil_used) {
+        Ok(slots) => slots,
+        Err(error) => {
+            error.restore(py);
+            null_mut()
+        }
+    }
+}
+
+fn slots(name: &'static str, doc: &'static str, exec: ffi::modexecfunc, gil_used: bool) -> PyResult<*mut c_void> {
+    let c_name = names::checked(name)?;
+    let c_doc = names::doc(doc)?;
+    // SAFETY: the name and doc live forever (static or leaked text); null comes with an exception set.
+    Ok(unsafe { ffi::pytl_module_slots(c_name, c_doc, exec, c_int::from(gil_used)) })
+}
+
+/// The body of the module's exec slot: 0, or -1 with an exception set. `fill` populates the first module object. One that
+/// is made later, because the module was removed from `sys.modules` and imported anew, gets what that one had then
+/// (`filled`), as CPython does itself for the `abi3` flavor. So an author's init function runs once, except when two
+/// threads import the file under two names at the same moment.
+pub fn exec(module: *mut ffi::PyObject, filled: &'static ObjCell, fill: fn(Python, &PyModule) -> PyResult<()>) -> c_int {
+    let _stack = stack::known();
+    // SAFETY: CPython executes a module on an attached thread.
+    let py = unsafe { Python::assume_gil_acquired() };
+    // SAFETY: the live module object that CPython made from the slots; it keeps its reference.
+    let module = unsafe { PyObject::from_borrowed_ptr(module) };
+    crate::callback::ret_int(py, once(py, module, filled, fill))
+}
+
+fn once(py: Python, module: PyObject, filled: &'static ObjCell, fill: fn(Python, &PyModule) -> PyResult<()>) -> PyResult<()> {
+    let contents = module.getattr(c"__dict__")?.extract::<PyDict>()?;
+    if let Some(first) = filled.get(py) {
+        for (name, value) in first.extract::<&PyDict>()?.items()? {
+            if contents.get(&name)?.is_none() {
+                contents.set(&name, &value)?; // the import system has set `__spec__` and the like already
+            }
+        }
+        return Ok(());
+    }
+    module::populate(py, module, fill)?;
+    filled.set(py, contents.as_object().call_method0(c"copy")?);
+    Ok(())
+}
+
+/// The body of `PyInit_<name>`: an ImportError.
+pub fn refuse_init() -> *mut ffi::PyObject {
+    // SAFETY: CPython calls it on an attached thread; the function needs no more than that.
+    unsafe { ffi::pytl_refuse_init() }
+}

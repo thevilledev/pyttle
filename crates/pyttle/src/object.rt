@@ -3,8 +3,10 @@
 //! A value of type `PyObject` owns one strong reference. A borrowed reference is a `&PyObject` made from a
 //! memory slot that holds the pointer (a trampoline parameter, an element of a `Vec<PyObject>`, the field of
 //! a wrapper), so its lifetime is the slot's. An API that has no such slot returns an owned `PyObject`.
-//! `PyObject` is not `Send`: it never leaves the thread that holds the GIL, and it must not be put in a static
-//! (`ObjCell`, `TypeCell` and `ExcCell` are for that).
+//! `PyObject` is not `Send`: it stays on one thread, and is used only while that thread is attached to the interpreter.
+//! `PyShared` is the reference for a place that other threads can reach, such as the value of a class, and for a
+//! `thread_local!`, which is emptied after the thread has left the interpreter; statics have
+//! `ObjCell`, `TypeCell` and `ExcCell`.
 
 use crate::checked;
 use crate::class::CompareOp;
@@ -26,7 +28,7 @@ impl Drop for PyObject {
             checked::gil("PyObject::drop");
             checked::alive(self.0, "PyObject::drop");
         }
-        // SAFETY: this value owns one reference, and holding it means holding the GIL.
+        // SAFETY: this value owns one reference, and holding it means that the thread is attached.
         unsafe { ffi::Py_DecRef(self.0) }
     }
 }
@@ -36,7 +38,7 @@ impl Clone for PyObject {
         if checked::on() {
             checked::gil("PyObject::clone");
         }
-        // SAFETY: the pointer is a live object and the GIL is held.
+        // SAFETY: the pointer is a live object and the thread is attached.
         unsafe { ffi::Py_IncRef(self.0) };
         PyObject(self.0)
     }
@@ -86,7 +88,7 @@ impl PyObject {
         pointer
     }
 
-    /// Holding an object implies holding the GIL, since objects are not `Send`.
+    /// Holding an object implies that the thread is attached, since objects are not `Send`.
     pub fn py(&self) -> Python {
         // SAFETY: see above.
         unsafe { Python::assume_gil_acquired() }
@@ -102,10 +104,11 @@ impl PyObject {
         self.0 == consts::ptr(consts::NONE)
     }
 
-    /// The object's type, borrowed (what `Py_TYPE` gives).
+    /// The object's type, borrowed (what `Py_TYPE` gives). Use it before any Python code can run; `get_type` gives a
+    /// reference of its own.
     pub fn type_ptr(&self) -> *mut ffi::PyTypeObject {
-        // SAFETY: the pointer is a live object, whose head holds the type.
-        unsafe { (*self.0).ob_type }
+        // SAFETY: a live object.
+        unsafe { ffi::type_of(self.0) }
     }
 
     pub fn get_type(&self) -> PyObject {
@@ -116,7 +119,7 @@ impl PyObject {
     /// The type's `__name__`, or `"?"` if it cannot be read. Never an error.
     // lint: bounded-recursion(calls str extraction, which never names a type)
     pub fn type_name(&self) -> String {
-        // SAFETY: the type pointer of a live object is a type object.
+        // SAFETY: the type pointer of a live object is a type object, which `PyType_GetName` reads before anything else.
         let name = unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyType_GetName(self.type_ptr())) };
         match name {
             Ok(name) => match <&str as FromPyObject>::extract(&name) {
@@ -316,8 +319,7 @@ impl PyObject {
     /// The type's name, after its module unless that is `builtins` (`numpy.bool`, not the bare `bool`).
     pub fn qualified_type_name(&self) -> String {
         let name = self.type_name();
-        // SAFETY: the type of a live object and a NUL-terminated name; a failure is fetched (and so cleared).
-        let module = unsafe { PyObject::from_owned_ptr_or_err(self.py(), ffi::PyObject_GetAttrString(self.type_ptr() as *mut ffi::PyObject, c"__module__".as_ptr())) };
+        let module = self.get_type().getattr(c"__module__");
         match module.as_ref().ok().map(|module| <&str as FromPyObject>::extract(module)) {
             Some(Ok(module)) if module != "builtins" => format!("{}.{}", module, name),
             _ => name,

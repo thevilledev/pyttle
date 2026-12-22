@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Set by `check_interpreter`, before any other entry point can be called.
 static NEEDED: AtomicBool = AtomicBool::new(false);
 
-/// For a module's init function: CPython 3.11 or later, not free-threaded, and for the Rattle build a version that can
-/// be told about its stack and is not newer than those it was tested on. False with `ImportError` set for any other
+/// For a module's init function: CPython 3.11 or later, not free-threaded (`abi3t`: 3.15 or later, either way), and for
+/// the Rattle build a version that can be told about its stack and is not newer than those it was tested on. False with `ImportError` set for any other
 /// interpreter, on which no other function of this crate may be called.
 pub fn check_interpreter(py: Python) -> bool {
     let _ = py;
-    // SAFETY: the token says that the GIL is held.
+    // SAFETY: the token says that the thread is attached.
     let state = unsafe { ffi::pytl_check_interpreter(c_int::from(BORROWED_STACK)) };
     NEEDED.store(state == 1, Ordering::Relaxed);
     state >= 0
@@ -34,7 +34,7 @@ pub struct Known {
 pub fn known() -> Known {
     let mut known = Known { entered: false, entry: ffi::PytlEntry { outer: [0, 0], known: null_mut(), state: null_mut() } };
     if NEEDED.load(Ordering::Relaxed) {
-        // SAFETY: an entry point runs with the GIL, on a stack of the Rattle build (`check_interpreter` set NEEDED);
+        // SAFETY: an entry point runs on an attached thread, on a stack of the Rattle build (`check_interpreter` set NEEDED);
         // the result is undone in `drop`, on the same thread.
         known.entered = unsafe { ffi::pytl_stack_enter(&raw mut known.entry) } != 0;
     }
@@ -44,7 +44,7 @@ pub fn known() -> Known {
 impl Drop for Known {
     fn drop(&mut self) {
         if self.entered {
-            // SAFETY: what the matching `pytl_stack_enter` stored; the GIL is held at the end of an entry point.
+            // SAFETY: what the matching `pytl_stack_enter` stored; the thread is attached again at the end of an entry point.
             unsafe { ffi::pytl_stack_leave(&raw const self.entry) };
         }
     }

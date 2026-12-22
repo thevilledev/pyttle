@@ -3,10 +3,16 @@
 //! lies is caught here, not by an out-of-bounds slice in a kernel. `RawBuffer` leaves the dtype to run time.
 //! Every view holds the export until it is dropped; the `Py_buffer` is boxed because the exporter keeps its
 //! address until the release.
+//!
+//! An export keeps the memory where it is. It does not keep anybody from writing to it: Python code that this function
+//! calls, and other threads while this one is detached or, on a free-threaded build, at any time. A slice of items that
+//! change is undefined behavior in Rattle as in Rust, and nothing here can rule it out; the guides say so
+//! (docs/guide/buffers.md). `to_vec` is the way around it.
 
-use crate::buffer::{Dtype, Element};
+use crate::buffer::{Dtype, Element, check_items, has_items};
 use crate::checked;
 use pyttle_ffi::buffer as reads;
+use pyttle_ffi::export::Exportable;
 use crate::conv::FromPyObject;
 use crate::err::{Exc, PyErr, PyResult};
 use crate::ffi;
@@ -75,7 +81,26 @@ impl<T: Element> PyBuffer<T> {
         typed(object, ffi::PyBUF_C_CONTIGUOUS | ffi::PyBUF_FORMAT)
     }
 
+    /// The items. Nothing may write to them while the slice is in use, on whatever thread.
     pub fn as_slice(&self) -> &[T] { self.raw.items::<T>().unwrap_or(&[]) }
+
+    /// A copy of the items, which nobody else can change. If another thread writes to them meanwhile, the copy may have
+    /// some items from before and some from after.
+    pub fn to_vec(&self) -> PyResult<Vec<T>>
+    where
+        T: Exportable,
+    {
+        let count = self.len();
+        let mut copy: Vec<T> = Vec::new();
+        copy.try_reserve_exact(count)?;
+        // SAFETY: `count` whole, aligned items of the export, alive while the view is held; `T` is a number type, valid
+        // for any bits. They are read once each, as bytes, through raw pointers: no reference says that they stand still.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.raw.view.buf as *const u8, copy.as_mut_ptr() as *mut u8, count.saturating_mul(std::mem::size_of::<T>()));
+            copy.set_len(count);
+        }
+        Ok(copy)
+    }
 
     /// The number of items (the typed checks made them whole and aligned).
     pub fn len(&self) -> usize { reads::items::<T>(&self.raw.view, self.raw.contiguous).map_or(0, <[T]>::len) }
@@ -90,6 +115,7 @@ impl<T: Element> PyBuffer<T> {
 
 /// The checks of a typed view: dtype, then alignment (the length and shape were checked on acquisition).
 fn typed<T: Element>(object: &PyObject, flags: c_int) -> PyResult<PyBuffer<T>> {
+    check_items(T::dtype())?;
     let raw = View::acquire(object, flags)?;
     let dtype = Dtype::parse(raw.format(), raw.view.itemsize);
     if dtype != T::dtype() || dtype.size() != std::mem::size_of::<T>() {
@@ -163,14 +189,15 @@ impl RawBuffer {
 
     pub fn bytes(&self) -> &[u8] { self.raw.items::<u8>().unwrap_or(&[]) }
 
-    /// The items, if `T` is the buffer's dtype and the view is contiguous and aligned.
+    /// The items, if `T` is the buffer's dtype and the view is contiguous and aligned. `None` also for objects in the
+    /// `abi3t` flavor (see `ObjectSlot`).
     pub fn slice<T: Element>(&self) -> Option<&[T]> {
-        if T::dtype() == self.dtype { self.raw.items::<T>() } else { None }
+        if T::dtype() == self.dtype && has_items(self.dtype) { self.raw.items::<T>() } else { None }
     }
 
     /// As `slice`, for a writable export.
     pub fn slice_mut<T: Element>(&mut self) -> Option<&mut [T]> {
-        if T::dtype() == self.dtype { self.raw.items_mut::<T>() } else { None }
+        if T::dtype() == self.dtype && has_items(self.dtype) { self.raw.items_mut::<T>() } else { None }
     }
 
     pub fn shape(&self) -> &[isize] { self.raw.shape() }

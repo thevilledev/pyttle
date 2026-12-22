@@ -3,7 +3,9 @@
 //! Every instance has the layout `ffi::PytlInstance` (48 bytes): the object head, then the pointer to the
 //! boxed Rattle value at offset 16, a borrow flag, the weak-reference list and the instance dict. The layout
 //! is the same for every class, so `basicsize` and the offsets are constants and element loops can reach a
-//! value with one type-pointer comparison and one load (`payload_unchecked`).
+//! value with one type-pointer comparison and one load (`payload_unchecked`). In the `abi3t` flavor the head is
+//! opaque: the other four fields are 32 bytes that CPython puts behind those of the base class and finds again
+//! (`PyObject_GetTypeData`).
 //!
 //! `ClassSpec` (spec.rt) describes a class; `create_type` (create.rt) turns it into a heap type with
 //! `PyType_FromSpecWithBases`; instance.rt allocates, checks, reads and frees instances. `pyclass!` is only
@@ -16,6 +18,7 @@ mod spec;
 
 pub use create::create_type;
 pub use instance::{borrow, borrow_mut, class_receiver, dealloc, is_instance, new_instance, new_instance_of, payload, payload_unchecked};
+pub use pyttle_ffi::ThreadSafe;
 pub use pyttle_ffi::borrow::{PyRef, PyRefMut};
 pub use pyttle_ffi::compare::CompareOp;
 pub use spec::ClassSpec;
@@ -52,11 +55,16 @@ impl TypeCell {
 
 /// A Rattle type that has a Python class. `pyclass!` implements it; a binding crate may implement it by hand
 /// with a `ClassSpec` it fills itself.
-pub trait PyClass: Sized {
+///
+/// The bound `ThreadSafe` holds for every type in the `abi3` flavor. In `abi3t` it is `Send + Sync`, because several
+/// threads can use one instance at once: an error that a class does not have it means that something inside is not made
+/// for threads (docs/guide/threads.md).
+pub trait PyClass: Sized + ThreadSafe {
     /// The cell that holds the class's type object (one `static` per class).
     fn type_cell() -> &'static TypeCell;
 
-    /// Describes the class. Called once, when the type is created.
+    /// Describes the class. Called when the type is created: once, or by each of several threads that need the class
+    /// first at the same moment.
     fn class_spec() -> ClassSpec;
 
     /// The type object, created on first use. Borrowed and valid forever.
@@ -70,15 +78,16 @@ pub trait PyClass: Sized {
         let mutable = spec.mutable;
         let created = create_type(py, spec)?;
         // Creating a type can run Python code (`__init_subclass__` of a base, the dunder pass), which may
-        // have created and stored the type already; the first one stays.
-        let raced = cell.get();
-        if !raced.is_null() {
-            return Ok(raced);
+        // have created and stored the type already, and so may another thread; the first one stays.
+        let pointer = created.as_ptr() as *mut ffi::PyTypeObject;
+        cell.mutable.store(mutable, Ordering::Release); // the same whoever stores it
+        match cell.pointer.compare_exchange(null_mut(), pointer, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                std::mem::forget(created); // the cell has this reference now
+                Ok(pointer)
+            }
+            Err(first) => Ok(first),
         }
-        let pointer = created.into_ptr() as *mut ffi::PyTypeObject;
-        cell.mutable.store(mutable, Ordering::Release);
-        cell.pointer.store(pointer, Ordering::Release);
-        Ok(pointer)
     }
 }
 

@@ -1,16 +1,17 @@
 //! The borrow flag of mutable classes: `PyRef` and `PyRefMut`, guards over the value of an
 //! instance that count themselves in `PytlInstance::borrow` (0 free, n > 0 shared borrows, -1 exclusive) and
 //! restore it when dropped. Taking one is `pyttle::class::borrow` / `borrow_mut`, which check the type
-//! first; this file has only the flag arithmetic, which is plain data over the instance layout.
-//!
-//! The flag is touched only with the GIL held, so plain loads and stores are enough.
+//! first; the steps on the flag are in `flavor/`: plain loads and stores under the GIL, atomic ones where several threads
+//! can get here at once.
 
+use crate::flavor::{FREE_THREADED, borrow_exclusive, borrow_shared, payload, release_exclusive, release_shared};
 use crate::PytlInstance;
 use std::ops::{Deref, DerefMut};
 
 /// A shared borrow of an instance's value; dereferences to `&T`.
 pub struct PyRef<'a, T> {
     value: &'a T,
+    /// Null for a borrow that is not counted.
     flag: *mut isize,
 }
 
@@ -18,18 +19,24 @@ impl<'a, T> PyRef<'a, T> {
     /// Counts a shared borrow; `None` while the value is mutably borrowed (or the count is at its limit).
     ///
     /// # Safety
-    /// `instance` is a live instance whose payload is a non-null `T`, it stays alive for `'a`, and the GIL is held.
+    /// `instance` is a live instance whose payload is a non-null `T`, it stays alive for `'a`, and the thread is
+    /// attached (holds the GIL, where there is one).
     pub unsafe fn acquire(instance: *mut PytlInstance) -> Option<PyRef<'a, T>> {
         // SAFETY: the caller's contract.
         unsafe {
             let flag = &raw mut (*instance).borrow;
-            let count = *flag;
-            if count < 0 || count == isize::MAX {
-                return None;
-            }
-            *flag = count + 1;
-            Some(PyRef { value: &*((*instance).payload as *const T), flag })
+            if borrow_shared(flag) { Some(PyRef { value: &*(payload(instance) as *const T), flag }) } else { None }
         }
+    }
+
+    /// A borrow that leaves the flag alone, for frozen classes: threads that use one object need not take turns at a
+    /// counter that nobody looks at.
+    ///
+    /// # Safety
+    /// As `acquire`, nothing ever makes a `PyRefMut` of the class, and this is the `abi3t` flavor.
+    pub unsafe fn uncounted(instance: *mut PytlInstance) -> PyRef<'a, T> {
+        // SAFETY: the caller's contract.
+        PyRef { value: unsafe { &*(payload(instance) as *const T) }, flag: std::ptr::null_mut() }
     }
 }
 
@@ -43,12 +50,11 @@ impl<'a, T> Deref for PyRef<'a, T> {
 
 impl<'a, T> Drop for PyRef<'a, T> {
     fn drop(&mut self) {
-        // SAFETY: the instance outlives the guard (`acquire`'s contract) and the count includes this guard.
-        unsafe {
-            if *self.flag > 0 {
-                *self.flag -= 1;
-            }
+        if FREE_THREADED && self.flag.is_null() {
+            return; // only that flavor makes uncounted borrows
         }
+        // SAFETY: the instance outlives the guard (`acquire`'s contract) and the count includes this guard.
+        unsafe { release_shared(self.flag) }
     }
 }
 
@@ -64,14 +70,10 @@ impl<'a, T> PyRefMut<'a, T> {
     /// # Safety
     /// As `PyRef::acquire`, and the value is never reached except through these guards (a mutable class).
     pub unsafe fn acquire(instance: *mut PytlInstance) -> Option<PyRefMut<'a, T>> {
-        // SAFETY: the caller's contract; a flag of 0 means no other reference to the value exists.
+        // SAFETY: the caller's contract; a flag that was 0 means no other reference to the value exists.
         unsafe {
             let flag = &raw mut (*instance).borrow;
-            if *flag != 0 {
-                return None;
-            }
-            *flag = -1;
-            Some(PyRefMut { value: &mut *((*instance).payload as *mut T), flag })
+            if borrow_exclusive(flag) { Some(PyRefMut { value: &mut *(payload(instance) as *mut T), flag }) } else { None }
         }
     }
 }
@@ -93,6 +95,6 @@ impl<'a, T> DerefMut for PyRefMut<'a, T> {
 impl<'a, T> Drop for PyRefMut<'a, T> {
     fn drop(&mut self) {
         // SAFETY: the instance outlives the guard and holds -1 for it.
-        unsafe { *self.flag = 0 }
+        unsafe { release_exclusive(self.flag) }
     }
 }

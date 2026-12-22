@@ -1,0 +1,227 @@
+#![dialect(Rust)]
+//! The `abi3t` flavor: one file for CPython 3.15 and later, with the GIL or free-threaded. Objects are opaque: their
+//! type and a class's data are reached through functions. Many threads can be attached at once, so whatever two of them
+//! may touch is atomic or locked.
+
+use super::{PyCriticalSection_Begin, PyCriticalSection_End, PyDict_GetItemRef, PyList_GetItemRef, PyObject_GetTypeData, Py_TYPE};
+use crate::{PyTypeObject, modexecfunc};
+use std::ffi::{c_char, c_int, c_void};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+unsafe extern "C" {
+    // The functions of the C shim that only this flavor has.
+
+    /// What `PyModExport_NAME` returns, or null with an error set. The texts must live forever; `exec` fills the module;
+    /// `gil_used` is 0 or 1.
+    pub fn pytl_module_slots(name: *const c_char, doc: *const c_char, exec: modexecfunc, gil_used: c_int) -> *mut c_void;
+    /// The value of the `Py_tp_token` slot of every class.
+    pub safe fn pytl_token() -> *mut c_void;
+    /// Raises the ImportError of an interpreter that looks for `PyInit_NAME`; returns null.
+    pub fn pytl_refuse_init() -> *mut PyObject;
+}
+
+/// Whether several threads can be attached to the interpreter at once.
+pub const FREE_THREADED: bool = true;
+
+/// What a class's value must be: several threads may use it at once (`Sync`), and any of them may drop it (`Send`).
+/// Every `Send + Sync` type has it. A class with a `Cell`, `RefCell`, `Rc`, `PyObject` or raw pointer inside does not:
+/// use atomics, a `Mutex`, an `Arc` and `PyShared`.
+pub trait ThreadSafe: Send + Sync {}
+impl<T: Send + Sync> ThreadSafe for T {}
+
+/// Opaque: the header differs between the builds that this flavor runs on.
+#[repr(C)]
+pub struct PyObject(u8);
+
+/// What an instance adds to its base (`PytlInstance` in pyshim.c): 32 bytes, the same for all classes. `instance_of`
+/// finds it; its place in the object is CPython's business.
+#[repr(C)]
+pub struct PytlInstance {
+    /// `Box::into_raw` of the class's value, or null between allocation and initialization.
+    pub payload: AtomicPtr<c_void>,
+    /// 0 free, n > 0 shared borrows, -1 exclusive (mutable classes only).
+    pub borrow: isize,
+    pub weaklist: *mut PyObject,
+    pub dict: *mut PyObject,
+}
+
+/// `basicsize` of every pyttle class: negative, which means "so much more than the base class".
+pub const INSTANCE_SIZE: c_int = -32;
+/// Offset of `PytlInstance::payload`: what a `Py_T_PYSSIZET` member that shows the payload address names. The offsets
+/// count from the class's own data, as `INSTANCE_MEMBER_FLAG` says.
+pub const INSTANCE_PAYLOAD_OFFSET: isize = 0;
+pub const INSTANCE_WEAKLIST_OFFSET: isize = 16;
+pub const INSTANCE_DICT_OFFSET: isize = 24;
+/// `Py_RELATIVE_OFFSET`, added to the flags of a class's members.
+pub const INSTANCE_MEMBER_FLAG: c_int = 8;
+
+/// The object's type, borrowed. Another thread may assign `object.__class__` and drop the old type, which can only be
+/// freed once this thread runs Python code or detaches: use the pointer before that.
+///
+/// # Safety
+/// `object` is a live object.
+#[inline]
+pub unsafe fn type_of(object: *mut PyObject) -> *mut PyTypeObject {
+    // SAFETY: the caller's contract.
+    unsafe { Py_TYPE(object) }
+}
+
+/// The slot by which the garbage collector's functions know a class of this file: `Py_tp_token`.
+pub fn class_token() -> Option<(c_int, *mut c_void)> {
+    const PY_TP_TOKEN: c_int = 83;
+    Some((PY_TP_TOKEN, pytl_token()))
+}
+
+/// Where an instance keeps the value of the pyttle class `class`.
+///
+/// # Safety
+/// `object` is an instance of `class` or of a subclass, and `class` was made by `create_type`.
+#[inline]
+pub unsafe fn instance_of(object: *mut PyObject, class: *mut PyTypeObject) -> *mut PytlInstance {
+    // SAFETY: the caller's contract.
+    unsafe { PyObject_GetTypeData(object, class) as *mut PytlInstance }
+}
+
+/// # Safety
+/// `instance` came from `instance_of` and its object is alive.
+#[inline]
+pub unsafe fn payload(instance: *mut PytlInstance) -> *mut c_void {
+    // SAFETY: the caller's contract. A GC instance can be found (`gc.get_objects()`) before its value is set, so the
+    // load pairs with the store of `set_payload`.
+    unsafe { (*instance).payload.load(Ordering::Acquire) }
+}
+
+/// # Safety
+/// As `payload`; nobody else uses the value.
+#[inline]
+pub unsafe fn set_payload(instance: *mut PytlInstance, value: *mut c_void) {
+    // SAFETY: the caller's contract.
+    unsafe { (*instance).payload.store(value, Ordering::Release) }
+}
+
+// ---- the borrow flag (borrow.rt) ----
+
+/// The flag as the atomic that every thread sees.
+///
+/// # Safety
+/// `flag` is the flag of an instance that stays alive for `'a`, and it is only touched through this function.
+#[inline]
+unsafe fn shared_flag<'a>(flag: *mut isize) -> &'a AtomicIsize {
+    // SAFETY: the caller's contract; `AtomicIsize` has the size and alignment of `isize` (8 on the only target).
+    unsafe { &*(flag as *const AtomicIsize) }
+}
+
+/// Counts a shared borrow; false while the value is mutably borrowed (or the count is at its limit). `Acquire`: this
+/// thread sees all that the last exclusive borrow wrote.
+///
+/// # Safety
+/// `flag` is the flag of a live instance.
+#[inline]
+pub unsafe fn borrow_shared(flag: *mut isize) -> bool {
+    // SAFETY: the caller's contract.
+    let flag = unsafe { shared_flag(flag) };
+    let mut count = flag.load(Ordering::Relaxed);
+    loop {
+        if count < 0 || count == isize::MAX {
+            return false;
+        }
+        match flag.compare_exchange_weak(count, count + 1, Ordering::Acquire, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => count = now,
+        }
+    }
+}
+
+/// `Release`: a later exclusive borrow, by any thread, comes after every read of this one.
+///
+/// # Safety
+/// A `borrow_shared` of the same flag returned true and was not undone yet.
+#[inline]
+pub unsafe fn release_shared(flag: *mut isize) {
+    // SAFETY: the caller's contract; the count includes this borrow, so it stays above -1.
+    unsafe { shared_flag(flag) }.fetch_sub(1, Ordering::Release);
+}
+
+/// Takes the exclusive borrow; false while any other borrow exists. `Acquire`: this thread sees all that earlier
+/// borrows did.
+///
+/// # Safety
+/// `flag` is the flag of a live instance.
+#[inline]
+pub unsafe fn borrow_exclusive(flag: *mut isize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe { shared_flag(flag) }.compare_exchange(0, -1, Ordering::Acquire, Ordering::Relaxed).is_ok()
+}
+
+/// # Safety
+/// A `borrow_exclusive` of the same flag returned true and was not undone yet.
+#[inline]
+pub unsafe fn release_exclusive(flag: *mut isize) {
+    // SAFETY: the caller's contract; nobody else changes the flag while it is -1.
+    unsafe { shared_flag(flag) }.store(0, Ordering::Release)
+}
+
+// ---- containers that Python code can change ----
+
+/// `dict[key]` as a new reference; null if there is none, or with an exception set.
+///
+/// # Safety
+/// A dict and a live key.
+#[inline]
+pub unsafe fn dict_get(dict: *mut PyObject, key: *mut PyObject) -> *mut PyObject {
+    let mut value: *mut PyObject = null_mut();
+    // SAFETY: the caller's contract, and an out-pointer to a local, which is null after a miss or an error.
+    unsafe { PyDict_GetItemRef(dict, key, &raw mut value) };
+    value
+}
+
+/// `list[index]` as a new reference; null with `IndexError` set past the end.
+///
+/// # Safety
+/// A list.
+#[inline]
+pub unsafe fn list_get(list: *mut PyObject, index: isize) -> *mut PyObject {
+    // SAFETY: the caller's contract.
+    unsafe { PyList_GetItemRef(list, index) }
+}
+
+/// CPython's `PyCriticalSection`: two words that belong to it between begin and end.
+#[repr(C)]
+pub struct PyCriticalSection([usize; 2]);
+
+/// Runs `work` while no other thread can change `object`, which is locked as Python's own methods lock it. `work` runs
+/// no Python code and does not block: either would let go of the lock for a while.
+///
+/// # Safety
+/// A live object.
+pub unsafe fn locked<R, F: FnOnce() -> R>(object: *mut PyObject, work: F) -> R {
+    let mut section = PyCriticalSection([0, 0]);
+    // SAFETY: the caller's contract; the section stays where it is until it ends, on this thread. A panic in `work`
+    // ends the process, so nothing leaves without the end.
+    unsafe { PyCriticalSection_Begin(&raw mut section, object) };
+    let result = work();
+    // SAFETY: as above.
+    unsafe { PyCriticalSection_End(&raw mut section) };
+    result
+}
+
+/// Makes the few steps of a static cell (`ObjCell`, `ExcCell`) one step.
+pub struct CellLock(Mutex<()>);
+
+impl CellLock {
+    pub const fn new() -> CellLock {
+        CellLock(Mutex::new(()))
+    }
+
+    /// `work` neither runs Python code nor blocks: a thread that waits here stays attached, so the holder must not wait
+    /// for the interpreter.
+    pub fn run<R, F: FnOnce() -> R>(&self, work: F) -> R {
+        let _held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        work()
+    }
+}
+
+/// Nothing: with counts that several threads change, one look cannot tell a dead object from a live one.
+pub fn check_alive(_object: *mut PyObject, _operation: &str) {}

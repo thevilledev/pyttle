@@ -99,7 +99,7 @@ macro_rules! constructed {
         impl IntoPyObject for $ty {
             fn into_pyobject(self, py: Python) -> PyResult<PyObject> {
                 let $value = self;
-                // SAFETY: a plain constructor of CPython; the GIL is held.
+                // SAFETY: a plain constructor of CPython; the thread is attached.
                 unsafe { PyObject::from_owned_ptr_or_err(py, $make) }
             }
         }

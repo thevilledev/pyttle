@@ -23,7 +23,7 @@ enum ErrState {
 }
 
 /// A Python exception on its way to the interpreter. Not `Send`: a closure of `allow_threads` returns its own
-/// error type, which is mapped to a `PyErr` once the GIL is back.
+/// error type, which is mapped to a `PyErr` once the thread is attached again.
 pub struct PyErr {
     state: ErrState,
     /// A `TypeError` from extracting a parameter: binary special methods answer `NotImplemented` for it.
@@ -65,7 +65,7 @@ impl PyErr {
         let mut ptype: *mut ffi::PyObject = null_mut();
         let mut pvalue: *mut ffi::PyObject = null_mut();
         let mut ptraceback: *mut ffi::PyObject = null_mut();
-        // SAFETY: three out-pointers to locals; the GIL is held. Each result is an owned reference or null.
+        // SAFETY: three out-pointers to locals; the thread is attached. Each result is an owned reference or null.
         unsafe {
             ffi::PyErr_Fetch(&raw mut ptype, &raw mut pvalue, &raw mut ptraceback);
             if !ptype.is_null() {
@@ -89,7 +89,7 @@ impl PyErr {
     /// True while the interpreter has a current exception.
     pub fn occurred(py: Python) -> bool {
         let _ = py;
-        // SAFETY: the GIL is held.
+        // SAFETY: the thread is attached.
         !unsafe { ffi::PyErr_Occurred() }.is_null()
     }
 
@@ -100,7 +100,7 @@ impl PyErr {
             checked::gil("PyErr::restore");
         }
         match self.state {
-            ErrState::Lazy { kind, message, errno } => restore_lazy(lazy_class(&kind), &message, errno),
+            ErrState::Lazy { kind, message, errno } => restore_lazy(lazy_class(py, &kind).pointer, &message, errno),
             // SAFETY: PyErr_Restore steals the three references; null stands for an absent one.
             ErrState::Raised { ptype, pvalue, ptraceback } => unsafe {
                 ffi::PyErr_Restore(
@@ -122,11 +122,12 @@ impl PyErr {
         self.matches_ptr(py, class.as_ptr())
     }
 
-    fn matches_ptr(&self, _py: Python, class: *mut ffi::PyObject) -> bool {
+    fn matches_ptr(&self, py: Python, class: *mut ffi::PyObject) -> bool {
         let own = match &self.state {
-            ErrState::Lazy { kind, .. } => lazy_class(kind),
-            ErrState::Raised { ptype, .. } => ptype.as_ptr(),
+            ErrState::Lazy { kind, .. } => lazy_class(py, kind),
+            ErrState::Raised { ptype, .. } => LazyClass { pointer: ptype.as_ptr(), _held: None },
         };
+        let own = own.pointer;
         // SAFETY: both pointers are live objects (or null, which is checked first); the call sets no error.
         !own.is_null() && !class.is_null() && unsafe { ffi::PyErr_GivenExceptionMatches(own, class) } != 0
     }
@@ -226,11 +227,21 @@ impl PyErr {
     }
 }
 
-/// The class of an error that is not raised yet, borrowed; null for a cell that holds no class.
-fn lazy_class(kind: &ErrKind) -> *mut ffi::PyObject {
+/// The class of an error, with what keeps it alive.
+struct LazyClass {
+    /// Null for a cell that holds no class.
+    pointer: *mut ffi::PyObject,
+    _held: Option<PyObject>,
+}
+
+/// The class of an error that is not raised yet. The class of a cell is held, since another thread may `adopt` a new one.
+fn lazy_class(py: Python, kind: &ErrKind) -> LazyClass {
     match kind {
-        ErrKind::Builtin(kind) => kind.as_ptr(),
-        ErrKind::Custom(cell) => cell.as_ptr(),
+        ErrKind::Builtin(kind) => LazyClass { pointer: kind.as_ptr(), _held: None },
+        ErrKind::Custom(cell) => {
+            let held = cell.get(py);
+            LazyClass { pointer: held.as_ref().map_or(null_mut(), PyObject::as_ptr), _held: held }
+        }
     }
 }
 
@@ -276,7 +287,7 @@ fn restore_lazy(class: *mut ffi::PyObject, message: &str, errno: Option<i32>) {
 /// `UnicodeDecodeError` takes five arguments: `(encoding, object, start, end, reason)`.
 // lint: bounded-recursion(the error restored here is never a UnicodeDecodeError again)
 fn restore_decode_error(message: &str) {
-    // SAFETY: called by `restore`, which holds the GIL.
+    // SAFETY: called by `restore`, which has the token.
     let py = unsafe { Python::assume_gil_acquired() };
     match decode_error(py, message) {
         Ok(instance) => PyErr::from_instance(py, instance).restore(py),
@@ -297,11 +308,13 @@ fn decode_error(py: Python, message: &str) -> PyResult<PyObject> {
 /// `pub static MY_ERROR: ExcCell = ExcCell::new();`. The cell keeps its class for the life of the process.
 pub struct ExcCell {
     class: AtomicPtr<ffi::PyObject>,
+    /// As in `ObjCell`.
+    lock: ffi::CellLock,
 }
 
 impl ExcCell {
     pub const fn new() -> ExcCell {
-        ExcCell { class: AtomicPtr::new(null_mut()) }
+        ExcCell { class: AtomicPtr::new(null_mut()), lock: ffi::CellLock::new() }
     }
 
     /// Creates the class (`name` is `"module.Name"`, dots allowed in the module part) as a subclass of a
@@ -331,19 +344,25 @@ impl ExcCell {
             PyObject::from_owned_ptr_or_err(py, ffi::PyErr_NewExceptionWithDoc(name.as_ptr(), doc, base, null_mut()))?
         };
         // Creating the class runs Python code (`__init_subclass__` of a base), which may have filled the cell
-        // already: the class stored first stays, so every caller sees one class.
-        if let Some(made) = self.get(py) {
-            return Ok(made);
-        }
-        self.class.store(class.clone().into_ptr(), Ordering::Relaxed); // this reference is kept for ever
-        Ok(class)
+        // already, as may another thread: the class stored first stays, so every caller sees one class.
+        let kept = self.lock.run(|| {
+            let pointer = self.as_ptr();
+            if pointer.is_null() {
+                self.class.store(class.clone().into_ptr(), Ordering::Release); // this reference is kept for ever
+                return None;
+            }
+            // SAFETY: a class that the cell keeps alive.
+            Some(unsafe { PyObject::from_borrowed_ptr(pointer) })
+        });
+        Ok(kept.unwrap_or(class))
     }
 
     /// Uses a class that Python code defined. A class held before is released.
     pub fn adopt(&'static self, py: Python, class: PyObject) {
         let _ = py;
-        let previous = self.class.swap(class.into_ptr(), Ordering::Relaxed);
-        // SAFETY: the cell owned one reference to the previous class (or held null), and the GIL is held.
+        let class = class.into_ptr();
+        let previous = self.lock.run(|| self.class.swap(class, Ordering::AcqRel));
+        // SAFETY: the cell owned one reference to the previous class (or held null), which is released after the lock.
         drop(unsafe { PyObject::from_owned_ptr_or_opt(previous) });
     }
 
@@ -355,14 +374,16 @@ impl ExcCell {
     /// The class as a new reference, or `None` before `create` / `adopt`.
     pub fn get(&'static self, py: Python) -> Option<PyObject> {
         let _ = py;
-        let class = self.as_ptr();
-        // SAFETY: a non-null pointer in the cell is a class that the cell keeps alive.
-        if class.is_null() { None } else { Some(unsafe { PyObject::from_borrowed_ptr(class) }) }
+        self.lock.run(|| {
+            let class = self.as_ptr();
+            // SAFETY: a non-null pointer in the cell is a class that the cell keeps alive while the lock is held.
+            if class.is_null() { None } else { Some(unsafe { PyObject::from_borrowed_ptr(class) }) }
+        })
     }
 
-    /// The class, borrowed, or null. Valid until the next `adopt`: use it at once, with the GIL held.
+    /// The class, borrowed, or null. Valid until the next `adopt`, as with `ObjCell::as_ptr`.
     pub fn as_ptr(&self) -> *mut ffi::PyObject {
-        self.class.load(Ordering::Relaxed)
+        self.class.load(Ordering::Acquire)
     }
 }
 

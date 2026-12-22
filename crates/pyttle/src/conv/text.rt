@@ -105,14 +105,13 @@ impl<'a> FromPyObject<'a> for &'a [u8] {
 
 impl<'a> FromPyObject<'a> for Vec<u8> {
     fn extract(object: &'a PyObject) -> PyResult<Vec<u8>> {
-        let borrowed: &[u8] = if object.has_type_flag(ffi::Py_TPFLAGS_BYTES_SUBCLASS) {
-            <&[u8] as FromPyObject>::extract(object)?
-        } else if object.is_builtin(ffi::PYTL_TYPE_BYTEARRAY) {
-            // SAFETY: a bytearray; its buffer is read at once, before any Python code can resize it.
-            unsafe { bytes_at(ffi::PyByteArray_AsString(object.as_ptr()), ffi::PyByteArray_Size(object.as_ptr()))? }
-        } else {
-            return Err(object.wrong_type("bytes or bytearray"));
-        };
+        if !object.has_type_flag(ffi::Py_TPFLAGS_BYTES_SUBCLASS) {
+            return match <&crate::types::PyByteArray as FromPyObject>::extract(object) {
+                Ok(array) => array.to_vec(),
+                Err(_) => Err(object.wrong_type("bytes or bytearray")),
+            };
+        }
+        let borrowed = <&[u8] as FromPyObject>::extract(object)?;
         let mut copy: Vec<u8> = Vec::new();
         copy.try_reserve_exact(borrowed.len())?;
         copy.extend_from_slice(borrowed);

@@ -12,19 +12,37 @@ pub use export::NativeArray;
 pub use pyttle_ffi::export::{ArrayData, Exportable};
 pub use view::{PyBuffer, PyBufferMut, RawBuffer};
 
+use crate::err::{Exc, PyErr, PyResult};
 use crate::ffi;
 use crate::object::PyObject;
 
+/// Whether items of this dtype may be handed out as a slice.
+pub(crate) fn has_items(dtype: Dtype) -> bool {
+    !(ffi::FREE_THREADED && dtype == Dtype::Object)
+}
+
+/// `TypeError` for the items that `has_items` refuses.
+pub(crate) fn check_items(dtype: Dtype) -> PyResult<()> {
+    if has_items(dtype) {
+        return Ok(());
+    }
+    Err(PyErr::new(Exc::TypeError, "arrays of objects cannot be read safely while other threads run (abi3t); pass a list"))
+}
+
 /// One item of a `dtype=object` buffer: a pointer owned by the exporter, possibly null. Turn it into an owned
 /// `PyObject` before any Python code can run (the array's owner may replace the item), and never touch it
-/// without the GIL.
+/// while the thread is detached.
+///
+/// Only the GIL makes this safe: without it, another thread may replace the item, and free the object, between the two
+/// steps of `to_object`. So the `abi3t` flavor gives out no items of object arrays: asking for them is a `TypeError`.
 #[repr(transparent)]
 pub struct ObjectSlot(*mut ffi::PyObject);
 
 impl ObjectSlot {
     /// The item as a new reference; `None` for a null slot.
     pub fn to_object(&self) -> Option<PyObject> {
-        // SAFETY: a non-null item of a live object array is a live object, and the GIL is held (see above).
+        // SAFETY: a non-null item of a live object array is a live object, and the GIL is held (`abi3t` makes no
+        // view of such items).
         if self.0.is_null() { None } else { Some(unsafe { PyObject::from_borrowed_ptr(self.0) }) }
     }
 

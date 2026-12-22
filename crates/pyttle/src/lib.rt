@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 //! pyttle: CPython bindings for Rattle, on the limited API of CPython 3.11 (one `.abi3.so` runs on
-//! 3.11 to 3.15).
+//! 3.11 to 3.15). The flavor `abi3t` is for CPython 3.15 and later, free-threaded builds included.
 //!
 //! Layers, bottom up: `ffi` (the imported C-API functions, the C shim `csrc/pyshim.c`, struct mirrors);
 //! `Python`, `PyObject` and the typed wrappers (owned and borrowed references); `PyErr` and the exception
@@ -18,11 +18,13 @@ pub mod checked;
 pub mod class;
 pub mod conv;
 pub mod err;
+mod flavor;
 mod macros;
 pub mod module;
 pub mod names;
 pub mod object;
 pub mod python;
+pub mod shared;
 pub mod stack;
 pub mod types;
 
@@ -32,6 +34,7 @@ pub use conv::{FromPyObject, IntoPyObject, ListItem, PyReturn, SeqItem};
 pub use err::{Exc, ExcCell, PyErr, PyResult};
 pub use object::PyObject;
 pub use python::Python;
+pub use shared::PyShared;
 pub use args::{VarArgs, VarKwargs};
 pub use types::{ObjCell, PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyModule, PySet, PySlice, PyTuple, PyType, SliceIndices};
 
@@ -43,6 +46,7 @@ pub mod prelude {
     pub use crate::err::{Exc, ExcCell, PyErr, PyResult};
     pub use crate::object::PyObject;
     pub use crate::python::Python;
+    pub use crate::shared::PyShared;
     pub use crate::args::{VarArgs, VarKwargs};
     pub use crate::types::{ObjCell, PyByteArray, PyBytes, PyDict, PyIterator, PyList, PyModule, PySet, PySlice, PyTuple, PyType, SliceIndices};
 }
