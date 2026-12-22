@@ -25,6 +25,7 @@ way); every `crates/*/csrc/abi.txt` and `examples/*/csrc/abi.txt` is included wi
 
 import ast
 import ctypes
+import os
 import re
 import subprocess
 import sys
@@ -203,7 +204,8 @@ def generated():
 
 def compile_check(source, what, defines):
     """Compiles `source` (syntax and types only) with these macros. Returns True when it is accepted."""
-    scratch = ROOT / "build" / "tmp" / "pyapi_gen"
+    # the package `pyttle` names a folder of the project that it builds: its own may be read-only
+    scratch = Path(os.environ.get("PYTTLE_SCRATCH") or ROOT / "build" / "tmp") / "pyapi_gen"
     scratch.mkdir(parents=True, exist_ok=True)
     path = scratch / f"{what}.c"
     path.write_text(source)
@@ -212,7 +214,7 @@ def compile_check(source, what, defines):
     done = subprocess.run(command, capture_output=True, text=True)
     if done.returncode != 0:
         sys.stderr.write(done.stderr)
-        print(f"FAIL {what}: the C compiler rejects {path.relative_to(ROOT)}")
+        print(f"FAIL {what}: the C compiler rejects {path.relative_to(ROOT) if path.is_relative_to(ROOT) else path}")
         return False
     return True
 
