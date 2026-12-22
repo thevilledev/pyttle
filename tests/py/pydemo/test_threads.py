@@ -157,6 +157,30 @@ def test_daemon_thread_inside_allow_threads_at_exit():
         assert result.stdout.strip() == "exiting"
 
 
+def test_daemon_threads_that_wait_for_the_gil_at_exit():
+    """The interpreter begins to finalize while they are on their way out of allow_threads. Before 3.14 it ends such threads
+    with pthread_exit, which must not get as far as native frames."""
+    for _ in range(5):
+        result = run_script("""
+            import atexit, threading, time, pydemo
+            class Late:
+                def __del__(self, nap=time.sleep):
+                    nap(0.05)  # lets go of the GIL, so that the threads get it, and with it their end
+            late = Late()
+            late.me = late
+            def loop():
+                while True:
+                    pydemo.hammer(pair, 100)
+                    pydemo.busy_released(5000)
+            pair = pydemo.Pair()
+            for _ in range(8):
+                threading.Thread(target=loop, daemon=True).start()
+            atexit.register(pydemo.spin_checked, 20)  # all of them wait when the shutdown begins
+            time.sleep(0.05)
+        """)
+        assert (result.returncode, result.stderr) == (0, "")
+
+
 def test_allow_threads_from_del_during_finalization():
     """Must print 4.5, then `del: 4.5`, and exit 0. A shim that parked every thread while the interpreter finalizes
     would hang here: the finalizing thread itself must get the GIL back."""

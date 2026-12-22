@@ -286,13 +286,24 @@ PyThreadState *pytl_save_thread(int *own_exit) {
     return PyEval_SaveThread();
 }
 
+static void pytl_park(void *unused) {
+    (void)unused;
+    for (;;) pause();
+}
+
 /* PyEval_RestoreThread ends any other thread with pthread_exit while the interpreter finalizes (before
- * 3.14), which must not unwind through Rattle frames. Park such a thread instead, as 3.14 does. */
+ * 3.14), which must not unwind through Rattle frames. Park such a thread instead, as 3.14 does. The interpreter may
+ * also begin to finalize while the thread waits for the GIL in there: then pthread_exit comes as far as the cleanup
+ * handler of this frame, and that never returns. */
 void pytl_restore_thread(PyThreadState *state, int own_exit) {
-    if (!own_exit) {
-        while (pytl_is_finalizing()) pause();
+    if (Py_Version >= 0x030E0000 || own_exit) {
+        PyEval_RestoreThread(state);
+        return;
     }
+    while (pytl_is_finalizing()) pause();
+    pthread_cleanup_push(pytl_park, NULL);
     PyEval_RestoreThread(state);
+    pthread_cleanup_pop(0);
 }
 
 extern int PyGILState_Check(void) __attribute__((weak));   /* exported, but not in the limited API */
