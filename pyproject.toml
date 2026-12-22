@@ -1,0 +1,24 @@
+# The Python package `pyttle`: the command, the build backend, and in it the crates and tools of this repository. It
+# builds itself (python/pyttle/_self.py), so nothing has to be downloaded for it.
+
+[build-system]
+requires = []
+build-backend = "pyttle._self"
+backend-path = ["python"]
+
+[project]
+name = "pyttle"
+version = "0.1.0"
+description = "Python extension modules in Rattle: the framework, and the tool that builds and packages them"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "thevilledev" }]
+classifiers = ["Operating System :: POSIX :: Linux", "Private :: Do Not Upload"]
+
+[project.scripts]
+pyttle = "pyttle.cli:main"
+
+[project.urls]
+Repository = "https://github.com/thevilledev/pyttle"
