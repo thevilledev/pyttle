@@ -1,6 +1,6 @@
 #!/bin/sh
 # Every check of the repository: lint, macro sizes, the tests of the tools and the documentation, the test extension
-# and the examples.
+# and the examples, and wheels (about 1.5 minutes for each backend).
 #
 #   sh tools/check.sh [shadow] [rattle]    default: shadow, and rattle if $RATTLE and $RATTLE_STD are set
 #
@@ -28,3 +28,4 @@ set -x
 for backend in "$@"; do
     "$python" tools/pyext.py test pydemo examples --backend "$backend" $interpreters
 done
+PACKAGING_BACKENDS="$*" "$python" -m pytest -q tests/packaging
