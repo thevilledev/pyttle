@@ -1,0 +1,203 @@
+#![dialect(Rust)]
+//! The `abi3` flavor: one file for CPython 3.11 and later with the GIL. The object header has its fixed layout, and
+//! whatever happens between two calls into Python happens without interruption, so plain loads and stores are enough.
+
+use crate::{PyDict_GetItemWithError, PyList_GetItem, PyTypeObject, Py_IncRef};
+use std::ffi::{c_int, c_void};
+
+/// Whether several threads can be attached to the interpreter at once.
+pub const FREE_THREADED: bool = false;
+
+/// What a class's value must be. Under the GIL there is no demand: any thread may use the value, one at a time.
+pub trait ThreadSafe {}
+impl<T> ThreadSafe for T {}
+
+/// The head of every Python object.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PyObject {
+    pub ob_refcnt: isize,
+    pub ob_type: *mut PyTypeObject,
+}
+
+/// The instance of every pyttle class (`PytlInstance` in pyshim.c): 48 bytes, the same for all classes.
+/// The offsets are public and fixed: `payload` 16, `borrow` 24, `weaklist` 32, `dict` 40.
+#[repr(C)]
+pub struct PytlInstance {
+    pub head: PyObject,
+    /// `Box::into_raw` of the class's value, or null between allocation and initialization.
+    pub payload: *mut c_void,
+    /// 0 free, n > 0 shared borrows, -1 exclusive (mutable classes only).
+    pub borrow: isize,
+    pub weaklist: *mut PyObject,
+    pub dict: *mut PyObject,
+}
+
+/// `basicsize` of every pyttle class.
+pub const INSTANCE_SIZE: c_int = 48;
+/// Offset of `PytlInstance::payload`: what a `Py_T_PYSSIZET` member that shows the payload address names.
+pub const INSTANCE_PAYLOAD_OFFSET: isize = 16;
+pub const INSTANCE_WEAKLIST_OFFSET: isize = 32;
+pub const INSTANCE_DICT_OFFSET: isize = 40;
+/// Added to the flags of a class's members: how their offsets count.
+pub const INSTANCE_MEMBER_FLAG: c_int = 0;
+
+/// The object's type, borrowed.
+///
+/// # Safety
+/// `object` is a live object.
+#[inline]
+pub unsafe fn type_of(object: *mut PyObject) -> *mut PyTypeObject {
+    // SAFETY: the caller's contract; the head holds the type.
+    unsafe { (*object).ob_type }
+}
+
+/// The slot by which the garbage collector's functions know a class: not needed with a fixed layout.
+pub fn class_token() -> Option<(c_int, *mut c_void)> {
+    None
+}
+
+/// Where an instance keeps the value of the pyttle class `class`.
+///
+/// # Safety
+/// `object` is an instance of `class` or of a subclass, and `class` was made by `create_type`.
+#[inline]
+pub unsafe fn instance_of(object: *mut PyObject, _class: *mut PyTypeObject) -> *mut PytlInstance {
+    object as *mut PytlInstance
+}
+
+/// # Safety
+/// `instance` came from `instance_of` and its object is alive.
+#[inline]
+pub unsafe fn payload(instance: *mut PytlInstance) -> *mut c_void {
+    // SAFETY: the caller's contract.
+    unsafe { (*instance).payload }
+}
+
+/// # Safety
+/// As `payload`; nobody else uses the instance.
+#[inline]
+pub unsafe fn set_payload(instance: *mut PytlInstance, value: *mut c_void) {
+    // SAFETY: the caller's contract.
+    unsafe { (*instance).payload = value }
+}
+
+// ---- the borrow flag (borrow.rt) ----
+
+/// Counts a shared borrow; false while the value is mutably borrowed (or the count is at its limit).
+///
+/// # Safety
+/// `flag` is the flag of a live instance.
+#[inline]
+pub unsafe fn borrow_shared(flag: *mut isize) -> bool {
+    // SAFETY: the caller's contract; nobody else is between the load and the store.
+    unsafe {
+        let count = *flag;
+        if count < 0 || count == isize::MAX {
+            return false;
+        }
+        *flag = count + 1;
+    }
+    true
+}
+
+/// # Safety
+/// A `borrow_shared` of the same flag returned true and was not undone yet.
+#[inline]
+pub unsafe fn release_shared(flag: *mut isize) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if *flag > 0 {
+            *flag -= 1;
+        }
+    }
+}
+
+/// Takes the exclusive borrow; false while any other borrow exists.
+///
+/// # Safety
+/// `flag` is the flag of a live instance.
+#[inline]
+pub unsafe fn borrow_exclusive(flag: *mut isize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if *flag != 0 {
+            return false;
+        }
+        *flag = -1;
+    }
+    true
+}
+
+/// # Safety
+/// A `borrow_exclusive` of the same flag returned true and was not undone yet.
+#[inline]
+pub unsafe fn release_exclusive(flag: *mut isize) {
+    // SAFETY: the caller's contract.
+    unsafe { *flag = 0 }
+}
+
+// ---- containers that Python code can change ----
+
+/// `dict[key]` as a new reference; null if there is none, or with an exception set.
+///
+/// # Safety
+/// A dict and a live key.
+#[inline]
+pub unsafe fn dict_get(dict: *mut PyObject, key: *mut PyObject) -> *mut PyObject {
+    // SAFETY: the caller's contract. The value is borrowed from the dict, and no Python code runs before the incref,
+    // which accepts null.
+    unsafe {
+        let value = PyDict_GetItemWithError(dict, key);
+        Py_IncRef(value);
+        value
+    }
+}
+
+/// `list[index]` as a new reference; null with `IndexError` set past the end.
+///
+/// # Safety
+/// A list.
+#[inline]
+pub unsafe fn list_get(list: *mut PyObject, index: isize) -> *mut PyObject {
+    // SAFETY: as in `dict_get`.
+    unsafe {
+        let item = PyList_GetItem(list, index);
+        Py_IncRef(item);
+        item
+    }
+}
+
+/// Runs `work` while no other thread can change `object`. `work` runs no Python code.
+///
+/// # Safety
+/// A live object.
+pub unsafe fn locked<R, F: FnOnce() -> R>(_object: *mut PyObject, work: F) -> R {
+    work()
+}
+
+/// Makes the few steps of a static cell (`ObjCell`, `ExcCell`) one step. Nothing to do under the GIL.
+pub struct CellLock;
+
+impl CellLock {
+    pub const fn new() -> CellLock {
+        CellLock
+    }
+
+    /// `work` neither runs Python code nor blocks.
+    pub fn run<R, F: FnOnce() -> R>(&self, work: F) -> R {
+        work()
+    }
+}
+
+/// Ends the process if the object's reference count is already zero (checked mode). Only the low half of the count is
+/// read: immortal objects (3.12) and the flag bits of later versions make the full width meaningless.
+pub fn check_alive(object: *mut PyObject, operation: &str) {
+    // SAFETY: the caller holds a reference, so the head is readable; the count starts the object and the
+    // target is little-endian, so its low 32 bits are the first four bytes.
+    let low = unsafe { (object as *const u32).read() };
+    if low == 0 {
+        eprintln!("pyttle (checked mode): {} of an object whose reference count is zero", operation);
+        std::process::abort(); // lint: proven deliberate: checked mode stops at a use after free rather than run on
+    }
+}

@@ -6,7 +6,7 @@ use pyttle::{
     Bool8, CompareOp, Exc, Exportable, NativeArray, PyErr, PyModule, PyObject, PyRef, PyRefMut, PyResult, Python, pyclass,
     pyfunctions, pymethods,
 };
-use std::cell::Cell;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// A counter changed in place; `history` keeps the values it had before each change.
 pub struct Counter {
@@ -154,9 +154,9 @@ pymethods! {
     }
 }
 
-/// A frozen class with an instance dict; its setter takes `&self` and changes a `Cell`.
+/// A frozen class with an instance dict; its setter takes `&self` and changes an atomic.
 pub struct Note {
-    level: Cell<i64>,
+    level: AtomicI64,
 }
 
 pyclass! {
@@ -165,12 +165,12 @@ pyclass! {
     class Note("pydemo.Note", dict, weakref) {
         #[new]
         fn new(level: i64 = 0) -> PyResult<Note> {
-            Ok(Note { level: Cell::new(level) })
+            Ok(Note { level: AtomicI64::new(level) })
         }
 
         #[getter]
         fn level(&self) -> i64 {
-            self.level.get()
+            self.level.load(Ordering::Relaxed)
         }
 
         #[setter]
@@ -178,7 +178,7 @@ pyclass! {
             if level < 0 {
                 return Err(PyErr::new(Exc::ValueError, "level must not be negative"));
             }
-            self.level.set(level);
+            self.level.store(level, Ordering::Relaxed);
             Ok(())
         }
     }

@@ -1,14 +1,17 @@
-"""The code of the documentation compiles and behaves as written, on both backends.
+"""The code of the documentation compiles and behaves as written, on both backends and in both flavors.
 
 Markers (HTML comments, invisible on the page) say what a fenced block is:
 
 - `<!-- module: NAME -->`: Rattle code. The blocks of one name on a page, joined, are the crate root of extension NAME.
   The six lines that every root starts with (HEADER) are added unless the page shows them.
 - `<!-- session: NAME -->`: a Python session, run as a doctest against that extension. The sessions of one page
-  share their names, top to bottom.
+  share their names, top to bottom. With `abi3` or `abi3t` after the name it holds in that flavor only.
 - in docs/getting-started.md, which is followed step by step in an empty folder beside the repository:
   `<!-- file: PATH -->` writes a file, `<!-- run -->` runs shell commands, `<!-- run: rattle -->` runs them if there is
   a Rattle compiler ($RATTLE and $RATTLE_STD).
+
+The Python that runs the tests shows its own flavor. For abi3t, that is else $PYTHON_ABI3T, or python3.15t if it is on
+PATH; without NumPy, it cannot run the page about arrays.
 """
 
 import os
@@ -23,8 +26,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 PAGES = sorted([ROOT / "README.md", *(ROOT / "docs" / "guide").glob("*.md")])
 TUTORIAL = ROOT / "docs" / "getting-started.md"
+sys.path.insert(0, str(ROOT / "tools"))
+from flavors import FLAVORS, Interpreter  # noqa: E402
 WORK = ROOT / "build" / "tmp" / "docs"
-BLOCK = re.compile(r"^<!-- (module|session|file|run)(?:: (\S+))? -->\n```[\w-]*\n(.*?)^```$", re.S | re.M)
+BLOCK = re.compile(r"^<!-- (module|session|file|run)(?:: (\S+)(?: (abi3t?))?)? -->\n```[\w-]*\n(.*?)^```$", re.S | re.M)
 HEADER = """\
 #![dialect(Rust)]
 #![recursion_limit = "512"]
@@ -43,17 +48,19 @@ sys.exit(1 if runner.failures or not runner.tries else 0)
 
 
 def blocks(page):
-    return [(kind, name, text) for kind, name, text in BLOCK.findall(page.read_text())]
+    return BLOCK.findall(page.read_text())
 
 
 def modules(page):
-    """name -> (crate root, session) of the extensions a page shows."""
+    """name -> (crate root, {flavor: session}) of the extensions a page shows."""
     found = {}
-    for kind, name, text in blocks(page):
+    for kind, name, only, text in blocks(page):
         if kind in ("module", "session"):
-            code, session = found.get(name, ("", ""))
-            found[name] = (code + text + "\n", session) if kind == "module" else (code, session + text + "\n")
-    return {name: (code if code.startswith("#![dialect") else HEADER + code, session) for name, (code, session) in found.items()}
+            code, sessions = found.setdefault(name, ([], {flavor: [] for flavor in FLAVORS}))
+            for part in [code] if kind == "module" else [sessions[flavor] for flavor in FLAVORS if only in ("", flavor)]:
+                part.append(text + "\n")
+    return {name: ("".join(code if code[0].startswith("#![dialect") else [HEADER, *code]), {flavor: "".join(it) for flavor, it in sessions.items()})
+            for name, (code, sessions) in found.items()}
 
 
 MODULES = {name: (page, *parts) for page in PAGES for name, parts in modules(page).items()}
@@ -74,9 +81,19 @@ def write_if_changed(path, text):
         path.write_text(text)
 
 
-def run_session(name, text, folder, script):
+def python_for(flavor):
+    """The interpreter that shows this flavor."""
+    if Interpreter.of(sys.executable).flavor().name == flavor:
+        return sys.executable
+    python = shutil.which(os.environ.get("PYTHON_ABI3T") or "python3.15t") if flavor == "abi3t" else None
+    if python is None:
+        pytest.skip(f"no interpreter for {flavor} (tests/docs/test_docs.py)")
+    return python
+
+
+def run_session(name, text, folder, script, python=sys.executable):
     script.write_text(text)
-    result = subprocess.run([sys.executable, "-c", DOCTEST, name, script], env=environment(PYTHONPATH=str(folder)),
+    result = subprocess.run([python, "-c", DOCTEST, name, script], env=environment(PYTHONPATH=str(folder)),
                             capture_output=True, text=True, timeout=300)
     assert result.returncode == 0, result.stdout[-6000:] + result.stderr[-3000:]
 
@@ -98,19 +115,24 @@ def test_no_marker_is_overlooked():
 
 def test_every_guide_page_has_tested_code():
     assert {page for page, _, _ in MODULES.values()} == {page for page in PAGES if page.name != "README.md" or page.parent == ROOT}
-    assert all(code.strip() and session.strip() for _, code, session in MODULES.values())
+    assert all(code.strip() and all(text.strip() for text in sessions.values()) for _, code, sessions in MODULES.values())
 
 
+@pytest.mark.parametrize("flavor", FLAVORS)
 @pytest.mark.parametrize("backend", ["shadow", "rattle"])
 @pytest.mark.parametrize("name", MODULES)
-def test_the_pages_code(workspace, name, backend):
+def test_the_pages_code(workspace, name, backend, flavor):
     if backend == "rattle" and not have_compiler():
         pytest.skip("no Rattle compiler ($RATTLE, $RATTLE_STD)")
-    page, _, session = MODULES[name]
-    result = subprocess.run([sys.executable, ROOT / "tools" / "pyext.py", "build", name, "--backend", backend],
-                            cwd=workspace, env=environment(), capture_output=True, text=True, timeout=1800)
+    python = python_for(flavor)
+    page, _, sessions = MODULES[name]
+    if "import numpy" in sessions[flavor] and subprocess.run([python, "-c", "import numpy"], capture_output=True).returncode != 0:
+        pytest.skip(f"{python} has no NumPy")
+    result = subprocess.run([sys.executable, ROOT / "tools" / "pyext.py", "build", name, "--backend", backend, "--abi", flavor,
+                             "--python", python], cwd=workspace, env=environment(), capture_output=True, text=True, timeout=1800)
     assert result.returncode == 0, result.stdout[-3000:] + result.stderr[-6000:]
-    run_session(f"{page.name}:{name}", session, workspace / "build" / "py" / backend, workspace / f"{name}-{backend}.txt")
+    folder = FLAVORS[flavor].beside(workspace / "build" / "py" / backend)
+    run_session(f"{page.name}:{name}", sessions[flavor], folder, workspace / f"{name}-{backend}-{flavor}.txt", python)
 
 
 def test_the_tutorial_step_by_step():
@@ -129,7 +151,7 @@ def test_the_tutorial_step_by_step():
     (work / "bin" / "python3").chmod(0o755)
     env = environment(PATH=f"{work / 'bin'}{os.pathsep}{os.environ['PATH']}")
     ran = 0
-    for kind, name, text in blocks(TUTORIAL):
+    for kind, name, _, text in blocks(TUTORIAL):
         if kind == "file":
             write_if_changed(project / name, text)
         elif kind == "run" and (name != "rattle" or have_compiler()):
@@ -137,6 +159,7 @@ def test_the_tutorial_step_by_step():
             assert result.returncode == 0, text + result.stdout[-3000:] + result.stderr[-3000:]
             ran += 1
         elif kind == "session":
-            run_session(f"getting-started.md:{name}", text, project / "build" / "py" / "shadow", work / "session.txt")
+            folder = Interpreter.of(sys.executable).flavor().beside(project / "build" / "py" / "shadow")
+            run_session(f"getting-started.md:{name}", text, folder, work / "session.txt")
             ran += 1
     assert ran >= 5

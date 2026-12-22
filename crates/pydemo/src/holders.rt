@@ -8,7 +8,7 @@ use crate::extras::{DemoError, parse_positive};
 use pyttle::{
     CompareOp, Exc, PyErr, PyIterator, PyList, PyModule, PyObject, PyResult, PySlice, Python, VarArgs, VarKwargs, pyclass,
 };
-use std::cell::RefCell;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// What a `Bag` was made from.
 pub struct Bag {
@@ -64,7 +64,14 @@ pyclass! {
 /// A named value with free attributes (`dict`): instances take part in reference cycles that the cyclic GC
 /// collects.
 pub struct Holder {
-    name: RefCell<String>,
+    name: Mutex<String>,
+}
+
+impl Holder {
+    /// The name, for a moment: no Python code runs while it is locked.
+    fn locked(&self) -> MutexGuard<'_, String> {
+        self.name.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 pyclass! {
@@ -79,12 +86,12 @@ pyclass! {
                     return Err(DemoError::Negative(value));
                 }
             }
-            Ok(Holder { name: RefCell::new(String::from(name)) })
+            Ok(Holder { name: Mutex::new(String::from(name)) })
         }
 
         #[getter]
         fn name(&self) -> String {
-            self.name.borrow().clone()
+            self.locked().clone()
         }
 
         /// The name; a name that is all digits must be a valid count.
@@ -93,17 +100,17 @@ pyclass! {
             if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
                 parse_positive(&name)?;
             }
-            *self.name.borrow_mut() = name;
+            *self.locked() = name;
             Ok(())
         }
 
         /// The name parsed as a count.
         fn count(&self) -> Result<i64, DemoError> {
-            parse_positive(&self.name.borrow())
+            parse_positive(&self.locked())
         }
 
         fn __hash__(&self) -> Result<isize, DemoError> {
-            Ok(isize::try_from(parse_positive(&self.name.borrow())?).unwrap_or(isize::MAX))
+            Ok(isize::try_from(parse_positive(&self.locked())?).unwrap_or(isize::MAX))
         }
     }
 }

@@ -51,6 +51,7 @@ pyfunctions! {
 - The buffer is released when the value is dropped, normally when the function returns.
 - Two arguments may be the same memory. `overlaps()` tells; check it before you write to one while reading the
   other.
+- Other code may write to the memory while you use it: see [below](#arrays-that-change).
 
 <!-- session: buffers -->
 ```pycon
@@ -148,13 +149,6 @@ pyfunctions! {
     }
 }
 
-fn buffers_init(_py: Python, module: &PyModule) -> PyResult<()> {
-    buffer_fns::register(module)?;
-    array_fns::register(module)?;
-    raw_fns::register(module)
-}
-
-pymodule!(PyInit_buffers, "buffers", "The code of the buffers page.", buffers_init);
 ```
 
 <!-- session: buffers -->
@@ -165,6 +159,10 @@ pymodule!(PyInit_buffers, "buffers", "The code of the buffers page.", buffers_in
 Traceback (most recent call last):
   ...
 TypeError: cannot sum float32
+```
+
+<!-- session: buffers abi3 -->
+```pycon
 >>> buffers.kinds(np.array([1, "two", None], dtype=object))
 ['int', 'str', 'NoneType']
 ```
@@ -172,9 +170,64 @@ TypeError: cannot sum float32
 An `ObjectSlot` holds a pointer that belongs to the array. Turn it into an owned object with `to_object()` before
 any Python code can run, since that code may replace the item. `replace(value)` stores one.
 
+Without a GIL, another thread can replace the item, and free the object, just as `to_object()` reaches for it. NumPy has
+no lock against that, so the build for [free-threaded Python](threads.md#free-threaded-python) gives out no items of
+object arrays. There, take a list (`array.tolist()`):
+
+<!-- session: buffers abi3t -->
+```pycon
+>>> buffers.kinds(np.array([1, "two", None], dtype=object))
+Traceback (most recent call last):
+  ...
+TypeError: argument 'items': arrays of objects cannot be read safely while other threads run (abi3t); pass a list
+```
+
 ## Long computations
 
 Take the slices first, then release the GIL around the arithmetic: see [The GIL and threads](threads.md).
+
+## Arrays that change
+
+A view keeps the array's memory in its place: it is not freed or moved until you drop the view. That is all it does. It
+does not keep others from writing to the items. Python code that you call can do that at any time, other threads can while
+you are inside `allow_threads`, and on [free-threaded Python](threads.md#free-threaded-python) they always can.
+
+`as_slice()` and `as_mut_slice()` promise the compiler that this does not happen. If it does, the numbers may be old, new or
+a mixture, and in principle anything can go wrong, since the compiler may read an item twice and take both for the same.
+pyttle cannot check it, and neither does NumPy. So say in your documentation that an array must not be changed during
+the call. Where you cannot rely on that, `PyBuffer::to_vec()` makes a copy of your own. It may have some items from before
+a change and some from after, but it stays as it is:
+
+<!-- module: buffers -->
+```rust
+pyfunctions! {
+    mod copy_fns;
+
+    /// The items divided by their sum, right also if another thread writes to the array meanwhile.
+    fn shares(py: Python, values: PyBuffer<f64>) -> PyResult<PyObject> {
+        let mut items = values.to_vec()?;
+        let sum: f64 = items.iter().sum();
+        items.iter_mut().for_each(|item| *item /= sum);
+        let shape = [items.len()];
+        NativeArray::from_vec(py, items, &shape)
+    }
+}
+
+fn buffers_init(_py: Python, module: &PyModule) -> PyResult<()> {
+    buffer_fns::register(module)?;
+    array_fns::register(module)?;
+    raw_fns::register(module)?;
+    copy_fns::register(module)
+}
+
+pymodule!(PyInit_buffers, "buffers", "The code of the buffers page.", buffers_init);
+```
+
+<!-- session: buffers -->
+```pycon
+>>> np.asarray(buffers.shares(np.array([1.0, 3.0])))
+array([0.25, 0.75])
+```
 
 ## NumPy ufuncs
 

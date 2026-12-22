@@ -11,18 +11,20 @@ use crate::types::PyModule;
 use std::ffi::{c_int, c_void};
 use std::ptr::null_mut;
 
-/// The body of `PyInit_<name>`: checks the interpreter, reads `PYTTLE_CHECKED`, creates the module (its
+pub use crate::flavor::*;
+
+/// The body of `PyInit_<name>` in the `abi3` flavor: checks the interpreter, creates the module (its
 /// `PyModuleDef` lives in C memory) and lets `fill` populate it. On error the exception is set and NULL
 /// returned, which CPython reports as the import's failure. `name` and `doc` end with a NUL.
 pub fn init(name: &'static str, doc: &'static str, fill: fn(Python, &PyModule) -> PyResult<()>) -> *mut ffi::PyObject {
-    // SAFETY: CPython holds the GIL while it runs a module's init function.
+    // SAFETY: CPython runs a module's init function on an attached thread.
     let py = unsafe { Python::assume_gil_acquired() };
     // Before anything else: other interpreters may lay out objects in another way.
     if !stack::check_interpreter(py) {
         return null_mut();
     }
     let _stack = stack::known();
-    match create(py, name, doc, fill) {
+    match create(py, name, doc).and_then(|module| populate(py, module, fill)) {
         Ok(module) => module.into_ptr(),
         Err(error) => {
             error.restore(py);
@@ -31,14 +33,18 @@ pub fn init(name: &'static str, doc: &'static str, fill: fn(Python, &PyModule) -
     }
 }
 
-fn create(py: Python, name: &'static str, doc: &'static str, fill: fn(Python, &PyModule) -> PyResult<()>) -> PyResult<PyObject> {
-    // SAFETY: a NUL-terminated literal.
-    checked::set(unsafe { ffi::pytl_env_flag(c"PYTTLE_CHECKED".as_ptr()) } != 0);
+fn create(py: Python, name: &'static str, doc: &'static str) -> PyResult<PyObject> {
     let c_name = names::checked(name)?;
     let c_doc = names::doc(doc)?;
     // SAFETY: the name and doc live forever (static or leaked text).
-    let module = unsafe { PyObject::from_owned_ptr_or_err(py, ffi::pytl_module_create(c_name, c_doc))? };
-    // SAFETY: the shim made a module.
+    unsafe { PyObject::from_owned_ptr_or_err(py, ffi::pytl_module_create(c_name, c_doc)) }
+}
+
+/// Reads `PYTTLE_CHECKED`, then lets `fill` populate a fresh module.
+pub(crate) fn populate(py: Python, module: PyObject, fill: fn(Python, &PyModule) -> PyResult<()>) -> PyResult<PyObject> {
+    // SAFETY: a NUL-terminated literal.
+    checked::set(unsafe { ffi::pytl_env_flag(c"PYTTLE_CHECKED".as_ptr()) } != 0);
+    // SAFETY: the caller made a module.
     let module = unsafe { PyModule::from_object_unchecked(module) };
     fill(py, &module)?;
     Ok(module.into_object())

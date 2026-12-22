@@ -15,6 +15,9 @@ and `extern`; `base`, every other crate, may not. Code under `#[cfg(test)]` or `
 `#[cfg(test)] mod x;`, `tests.rt` and `*_tests.rt` files and `*_tests` crates are test code: only the rules about the
 language subset apply there. Rule `test-mod` makes sure such a file is really compiled only for tests.
 
+A crate may have one `.rs` file, `src/flavor.rs`, for what differs between the flavors abi3 and abi3t (tools/flavors.py).
+Files in `src/flavor/` inherit no dialect from it, so each has to name it.
+
 Waivers are comments with a reason. `// lint: proven <reason>` waives a panic or float-order finding: at the end
 of a line for that line, on a line of its own for the statement, block or function below.
 `// lint: bounded-recursion(<reason>)` above a function leaves its calls out of the cycle search.
@@ -344,8 +347,9 @@ TEXT_RULES = [  # (rule, pattern, message)
     ("reserved-word", re.compile(r"\b(?:ghost|requires|ensures)\b"), "this identifier is a keyword of Rattle"),
     ("forbidden", re.compile(r"\bsize_of_val\s*(?:::\s*<[^;{}]*?>\s*)?\("), "`size_of_val` refuses a slice, str or dyn under Rattle: use `len * size_of::<T>()`"),
     ("forbidden", re.compile(r"\bBox\s*::\s*leak\s*\([^;]*\binto_boxed_(?:str|slice)\b"), "Rattle's `into_boxed_str`/`_slice` is no `Box`: use `String::leak` or `Vec::leak`"),
-    ("forbidden", re.compile(r"\binclude_bytes\s*!|#\[repr\([^)]*\bpacked\b|\bAsRef\s*<\s*(?:(?:\w+::)*(?:str|Path)\b|\[)|#\[cfg\([^\]]*\bfeature\b"),
-     "outside the dual-compile subset (include_bytes!, repr(packed), AsRef<str|Path|[T]> bounds, cfg(feature) in .rt)"),
+    ("forbidden", re.compile(r"\binclude_bytes\s*!|#\[repr\([^)]*\bpacked\b|\bAsRef\s*<\s*(?:(?:\w+::)*(?:str|Path)\b|\[)"),
+     "outside the dual-compile subset (include_bytes!, repr(packed), AsRef<str|Path|[T]> bounds)"),
+    ("forbidden", CFG_FEATURE := re.compile(r"#\[cfg\([^\]]*\bfeature\b"), "`cfg(feature = ..)` does not work in `.rt` files: put the item into `src/flavor.rs`"),
 ]
 FINAL_IMPL = re.compile(r"\bimpl\b[^{;]*?\b(Iterator|DoubleEndedIterator|Clone|Write|Read|PartialEq|PartialOrd|Ord)\s*(?:<[^{;]*>)?\s+for\b[^{;]*\{")
 FINAL = {"Clone": {"clone_from"}, "Write": {"write_fmt", "by_ref"}, "Read": {"by_ref", "bytes", "chain", "take"}, "PartialEq": {"ne"},
@@ -363,6 +367,8 @@ def line_rules(crate, source, covered):
                 crate.report(source, line, rule, message)
 
     for rule, pattern, message in TEXT_RULES:
+        if pattern is CFG_FEATURE and source.path.suffix == ".rs":
+            continue
         for m in pattern.finditer(code):
             emit(m.start(), rule, message)
     ordered = set()
@@ -451,8 +457,11 @@ def structure_rules(crate):
     for source in crate.sources:
         path, count = source.path, len(source.lines) - (1 if source.text.endswith("\n") else 0)
         generated = path.name.startswith("vectors_") or any(re.search(r"\bGENERATED\b|@generated", line) for line in source.lines[:5])
-        if path.suffix != ".rt":
-            crate.report(source, 1, "dialect", "sources are `.rt` files")
+        flavor = crate.root is not None and path == crate.root / "flavor.rs"
+        if path.suffix != ".rt" and not flavor:
+            crate.report(source, 1, "dialect", "sources are `.rt` files, except `src/flavor.rs`, where `cfg(feature = ..)` works")
+        if crate.root and path.is_relative_to(crate.root / "flavor") and source.lines[0].strip() != "#![dialect(Rust)]":
+            crate.report(source, 1, "dialect", "a file below `flavor.rs` starts with `#![dialect(Rust)]`: it inherits none from a `.rs` file")
         if path.name == "mod.rt":
             crate.report(source, 1, "mod-file", "write module `x` as `x.rt`, not `x/mod.rt`")
         relative = path.relative_to(crate.root).parts if crate.root else (path.name,)

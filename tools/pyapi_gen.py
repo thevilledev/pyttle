@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""The C-API import list of pyttle.
+"""The C-API import lists of pyttle.
 
 `crates/pyttle/api/api.txt` names every CPython function that pyttle imports, one per line:
 
     group | C return | name | C params | Rattle params | Rattle return | notes
 
-    tools/pyapi_gen.py rt               write crates/pyttle_ffi/src/api.rt from it
-    tools/pyapi_gen.py check [FILE..]   verify the list, the generated file and the constants
-    tools/pyapi_gen.py names [FILE..]   print the function names (what `pyext.py abi` allows)
+`api_abi3t.txt` beside it has those that only the abi3t flavor imports as well.
+
+    tools/pyapi_gen.py rt                          write crates/pyttle_ffi/src/api.rt and flavor/api_abi3t.rt from them
+    tools/pyapi_gen.py check [--abi ABI] [FILE..]  verify the lists, the generated files and the constants
+    tools/pyapi_gen.py names [FILE..]              print the function names (what `pyext.py abi` allows)
 
 `check` proves, with the headers and the library of the Python that runs it:
-  * every function exists in the limited API of 3.11 with exactly the C type written here (a C file that
-    assigns each function to a pointer of that type, compiled with -Werror=incompatible-pointer-types);
+  * every function exists in the limited API of 3.11 (`--abi abi3t`: in the stable ABI for free-threaded builds, 3.15)
+    with exactly the C type written here (a C file that assigns each function to a pointer of that type, compiled with
+    -Werror=incompatible-pointer-types);
   * the Rattle column spells that C type, parameter by parameter;
   * every name is an exported symbol of the running interpreter;
-  * crates/pyttle_ffi/src/api.rt is what `rt` would write;
+  * the generated files are what `rt` would write;
   * every constant of crates/pyttle_ffi/src/consts.rt has the value of the C macro of the same name.
 FILE arguments are `abi.txt` lists of extensions with C files of their own (same format, checked the same
 way); every `crates/*/csrc/abi.txt` and `examples/*/csrc/abi.txt` is included without being named.
@@ -31,8 +34,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 API_TXT = ROOT / "crates" / "pyttle" / "api" / "api.txt"
 API_RT = ROOT / "crates" / "pyttle_ffi" / "src" / "api.rt"
+ABI3T_TXT = API_TXT.with_name("api_abi3t.txt")
+ABI3T_RT = API_RT.parent / "flavor" / "api_abi3t.rt"
 CONSTS_RT = ROOT / "crates" / "pyttle_ffi" / "src" / "consts.rt"
 LIMITED_API = "0x030B0000"
+# What the C compiler gets for each flavor. The constants are those of the older API in both: pyttle hands CPython the
+# slot numbers that every version knows.
+SIGNATURES = {"abi3": [f"-DPy_LIMITED_API={LIMITED_API}"], "abi3t": ["-DPy_TARGET_ABI3T=0x030F0000"]}
+CONSTANTS = {"abi3": SIGNATURES["abi3"], "abi3t": SIGNATURES["abi3"] + SIGNATURES["abi3t"]}
 
 GROUPS = {
     "rc": "Reference counts",
@@ -77,10 +86,11 @@ RATTLE_TYPES = {
     "PyThreadState*": "*mut PyThreadState",
     "Py_buffer*": "*mut Py_buffer",
     "const Py_buffer*": "*const Py_buffer",
+    "PyCriticalSection*": "*mut PyCriticalSection",
 }
 
 # Types of the Rattle side that a declaration may name, and where api.rt finds them.
-FFI_TYPES = ["PyMethodDef", "PyModuleDef", "PyObject", "PyThreadState", "PyTypeObject", "PyType_Spec", "Py_buffer"]
+FFI_TYPES = ["PyCriticalSection", "PyMethodDef", "PyModuleDef", "PyObject", "PyThreadState", "PyTypeObject", "PyType_Spec", "Py_buffer"]
 C_TYPES = ["c_char", "c_int", "c_long", "c_ulong", "c_void"]
 
 
@@ -116,17 +126,18 @@ def read_list(path):
     return entries
 
 
-def render_rt(entries):
+def render_rt(entries, source="api.txt", what="CPython's stable ABI (3.11) that pyttle imports", root="super"):
     used = "\n".join(entry.rattle() for entry in entries)
     ffi_types = [name for name in FFI_TYPES if re.search(rf"\b{name}\b", used)]
     c_types = [name for name in C_TYPES if re.search(rf"\b{name}\b", used)]
-    lines = [
-        "// GENERATED from api/api.txt by tools/pyapi_gen.py rt. Do not edit: change api.txt and run it again.",
+    lines = ["#![dialect(Rust)]"] if root == "crate" else []  # below a .rs file, which hands no dialect down
+    lines += [
+        f"// GENERATED from api/{source} by tools/pyapi_gen.py rt. Do not edit: change {source} and run it again.",
         "//",
-        f"// The {len(entries)} functions of CPython's stable ABI (3.11) that pyttle imports. Every one is a real",
+        f"// The {len(entries)} functions of {what}. Every one is a real",
         "// exported symbol: no macro, no variadic function, no data symbol.",
         "",
-        f"use super::{{{', '.join(ffi_types)}}};",
+        f"use {root}::{{{', '.join(ffi_types)}}};",
         f"use std::ffi::{{{', '.join(c_types)}}};",
         "",
         'unsafe extern "C" {',
@@ -183,14 +194,21 @@ def include_dir():
     return sysconfig.get_paths()["include"]
 
 
-def compile_check(source, what):
-    """Compiles `source` (syntax and types only) against the limited API. Returns True when it is accepted."""
+def generated():
+    """The generated files with what they should hold."""
+    return {API_RT: render_rt(read_list(API_TXT)),
+            ABI3T_RT: render_rt(read_list(ABI3T_TXT), ABI3T_TXT.name,
+                                "the stable ABI for free-threaded builds (3.15) that only abi3t imports", "crate")}
+
+
+def compile_check(source, what, defines):
+    """Compiles `source` (syntax and types only) with these macros. Returns True when it is accepted."""
     scratch = ROOT / "build" / "tmp" / "pyapi_gen"
     scratch.mkdir(parents=True, exist_ok=True)
     path = scratch / f"{what}.c"
     path.write_text(source)
     command = ["cc", "-fsyntax-only", "-Wall", "-Wextra", "-Wno-unused-variable", "-Werror=incompatible-pointer-types",
-               f"-DPy_LIMITED_API={LIMITED_API}", "-I", include_dir(), str(path)]
+               *defines, "-I", include_dir(), str(path)]
     done = subprocess.run(command, capture_output=True, text=True)
     if done.returncode != 0:
         sys.stderr.write(done.stderr)
@@ -199,14 +217,14 @@ def compile_check(source, what):
     return True
 
 
-def check_signatures(path, entries):
+def check_signatures(path, entries, abi):
     lines = ["#include <Python.h>"]
     for index, entry in enumerate(entries):
         lines.append(f"static {entry.c_return} (*check_{index})({entry.c_params or 'void'}) = {entry.name};")
     path = Path(path).resolve()
     parts = path.relative_to(ROOT).parts if path.is_relative_to(ROOT) else path.parts[1:]
     label = "_".join(parts).removesuffix(".txt")
-    return compile_check("\n".join(lines) + "\n", "signatures_" + label)
+    return compile_check("\n".join(lines) + "\n", f"signatures_{abi}_{label}", SIGNATURES[abi])
 
 
 def check_symbols(path, entries):
@@ -237,19 +255,19 @@ def read_consts():
     return consts
 
 
-def check_consts():
+def check_consts(abi):
     lines = ["#include <Python.h>", "#include <structmember.h>",
              "#ifndef Py_READONLY  /* Python 3.11 has the member constants under their old names only */",
              "#define Py_T_OBJECT_EX T_OBJECT_EX", "#define Py_T_PYSSIZET T_PYSSIZET", "#define Py_READONLY READONLY", "#endif"]
     for name, value in read_consts():
         lines.append(f'_Static_assert((long long)({name}) == {value}LL, "{name} is not {value}");')
-    return compile_check("\n".join(lines) + "\n", "consts")
+    return compile_check("\n".join(lines) + "\n", f"consts_{abi}", CONSTANTS[abi])
 
 
-def lists_to_check(arguments):
+def lists_to_check(arguments, abi="abi3"):
     extra = sorted([*ROOT.glob("crates/*/csrc/abi.txt"), *ROOT.glob("examples/*/csrc/abi.txt")])
     named = [Path(argument).resolve() for argument in arguments]
-    return [API_TXT] + [path for path in extra if path not in named] + named
+    return [API_TXT] + [ABI3T_TXT] * (abi == "abi3t") + [path for path in extra if path not in named] + named
 
 
 def main():
@@ -259,35 +277,45 @@ def main():
     command, rest = arguments[0], arguments[1:]
 
     if command == "rt":
-        text = render_rt(read_list(API_TXT))
-        if rest == ["--stdout"]:
-            sys.stdout.write(text)
-        else:
-            API_RT.parent.mkdir(parents=True, exist_ok=True)
-            API_RT.write_text(text)
-            print(f"wrote {API_RT.relative_to(ROOT)}")
+        for path, text in generated().items():
+            if rest == ["--stdout"]:
+                sys.stdout.write(text)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+                print(f"wrote {path.relative_to(ROOT)}")
         return 0
 
+    abi = "abi3"
+    if rest[:1] == ["--abi"]:
+        if rest[1:2] not in (["abi3"], ["abi3t"]):
+            sys.exit("--abi is abi3 or abi3t")
+        abi, rest = rest[1], rest[2:]
+    if abi == "abi3t" and command == "check" and sys.version_info < (3, 15):
+        sys.exit(f"abi3t needs the headers of Python 3.15 or later, this is {sys.version.split()[0]}")
+
     if command == "names":
-        for path in lists_to_check(rest):
+        for path in lists_to_check(rest, abi):
             for entry in read_list(path):
                 print(entry.name)
         return 0
 
     ok = True
     total = 0
-    for path in lists_to_check(rest):
+    for path in lists_to_check(rest, abi):
         entries = read_list(path)
         total += len(entries)
         ok &= check_mapping(path, entries)
-        ok &= check_signatures(path, entries)
+        ok &= check_signatures(path, entries, abi)
         ok &= check_symbols(path, entries)
-    if not API_RT.exists() or API_RT.read_text() != render_rt(read_list(API_TXT)):
-        print(f"FAIL {API_RT.relative_to(ROOT)} is not what `tools/pyapi_gen.py rt` writes: run it")
-        ok = False
-    ok &= check_consts()
+    for path, text in generated().items():
+        if not path.exists() or path.read_text() != text:
+            print(f"FAIL {path.relative_to(ROOT)} is not what `tools/pyapi_gen.py rt` writes: run it")
+            ok = False
+    ok &= check_consts(abi)
     if ok:
-        print(f"ok: {total} functions match the limited API {LIMITED_API} of Python {sys.version.split()[0]}; "
+        what = f"the limited API {LIMITED_API}" if abi == "abi3" else "the stable ABI abi3t"
+        print(f"ok: {total} functions match {what} of Python {sys.version.split()[0]}; "
               f"{len(read_consts())} constants match the headers; api.rt is current")
     return 0 if ok else 1
 

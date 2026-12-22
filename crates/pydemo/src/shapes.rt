@@ -312,7 +312,7 @@ mod example {
             }
 
             fn __richcmp__(&self, other: &Point, op: CompareOp) -> PyResult<PyObject> {
-                // SAFETY: a slot method runs inside its trampoline, which holds the GIL.
+                // SAFETY: a slot method runs inside its trampoline, on an attached thread.
                 let py = unsafe { Python::assume_gil_acquired() };       // or take `py: Python` as the last parameter
                 match op {
                     CompareOp::Eq => (self.x == other.x && self.y == other.y).into_pyobject(py),
@@ -333,5 +333,5 @@ mod example {
         Ok(())
     }
 
-    pymodule!(PyInit_pydemo_example, "pydemo_example", "The pyttle demo module.", pydemo_init);
+    pymodule!(PyInit_pydemo_example, "pydemo_example", "The pyttle demo module.", pydemo_init, gil_used = false);
 }

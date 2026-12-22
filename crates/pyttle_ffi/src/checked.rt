@@ -1,7 +1,8 @@
 //! The switch of checked mode (`PYTTLE_CHECKED=1`) and its checks that need no exception machinery: the GIL
 //! and a live reference count. `pyttle::checked` re-exports them beside the checks that raise.
 
-use crate::{PyObject, pytl_gil_check};
+use crate::pytl_gil_check;
+pub use crate::flavor::check_alive as alive;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static CHECKED: AtomicBool = AtomicBool::new(false);
@@ -15,22 +16,11 @@ pub fn on() -> bool {
     CHECKED.load(Ordering::Relaxed)
 }
 
-/// Ends the process unless the calling thread holds the GIL: without it no exception can be raised.
+/// Ends the process unless the calling thread is attached to the interpreter (holds the GIL, where there is one):
+/// otherwise no exception can be raised.
 pub fn gil(operation: &str) {
     if pytl_gil_check() != 1 {
         eprintln!("pyttle (checked mode): {} without the GIL", operation);
         std::process::abort(); // lint: proven deliberate: checked mode stops here, no exception can be raised without the GIL
-    }
-}
-
-/// Ends the process if the object's reference count is already zero. Only the low half of the count is
-/// read: immortal objects (3.12) and the flag bits of later versions make the full width meaningless.
-pub fn alive(object: *mut PyObject, operation: &str) {
-    // SAFETY: the caller holds a reference, so the head is readable; the count starts the object and the
-    // target is little-endian, so its low 32 bits are the first four bytes.
-    let low = unsafe { (object as *const u32).read() };
-    if low == 0 {
-        eprintln!("pyttle (checked mode): {} of an object whose reference count is zero", operation);
-        std::process::abort(); // lint: proven deliberate: checked mode stops at a use after free rather than run on
     }
 }

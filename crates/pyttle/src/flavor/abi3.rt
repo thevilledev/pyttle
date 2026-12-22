@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+//! The `abi3` flavor: single-phase initialization, and what only the GIL makes safe.
+
+use crate::types::PyByteArray;
+
+impl PyByteArray {
+    /// The contents, writable. Valid until Python code runs again (a resize moves them). The `abi3t` flavor does not have
+    /// this method: there another thread may resize the bytearray at any time. `write` works in both.
+    pub fn as_mut_bytes(&mut self) -> &mut [u8] {
+        let size = self.len();
+        if size == 0 {
+            return &mut [];
+        }
+        // SAFETY: the bytearray owns `size` writable bytes at that address, borrowed mutably through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.as_ptr(), size) }
+    }
+}
+
+/// The function that CPython calls to import the module: `PyInit_NAME`, which returns the finished module. What the
+/// author said about the GIL plays no role where every thread holds it.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __pyt_module_entry {
+    ($init:ident, $name:literal, $doc:literal, $fill:path, $gil_used:literal) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $init() -> *mut $crate::ffi::PyObject {
+            $crate::module::init(concat!($name, "\0"), concat!($doc, "\0"), $fill)
+        }
+    };
+}

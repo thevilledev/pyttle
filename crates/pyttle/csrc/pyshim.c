@@ -1,8 +1,12 @@
+#ifndef Py_TARGET_ABI3T
 #define Py_LIMITED_API 0x030B0000
+#endif
 /* pyshim.c - the only C in a pyttle extension. Compiled into the image (Rattle build) or
  * linked into the cdylib (shadow build). Everything here needs a data symbol, a macro, a struct
- * layout that only the headers know, or a genuine C function address. The define above must stay the
- * first line: without it the object is not abi3. Exactly the pytl_* functions below are exported. */
+ * layout that only the headers know, or a genuine C function address. The lines above must stay the
+ * first ones: without them the object is not abi3. The `abi3t` flavor (tools/pyext.py --abi abi3t) is compiled with
+ * -DPy_TARGET_ABI3T=0x030F0000 instead, under which objects are opaque; `#ifdef Py_TARGET_ABI3T` marks what differs.
+ * Exactly the pytl_* functions below are exported. */
 #include <Python.h>
 #if PY_VERSION_HEX < 0x030C0000
 #include <structmember.h>   /* PyMemberDef; Python.h has it from 3.12 on */
@@ -14,7 +18,30 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef Py_TARGET_ABI3T
+#include <stdatomic.h>
+#endif
+
 /* ---- layouts that the Rattle side mirrors with #[repr(C)] ---- */
+#ifdef Py_TARGET_ABI3T
+/* What a class adds to its base: PyObject_GetTypeData finds it. The Rattle side reads `payload` and `borrow` as
+ * atomics. */
+typedef struct {
+    void *payload;        /* Box<T> of the Rattle value, or NULL */
+    Py_ssize_t borrow;    /* 0 free, >0 shared borrows, -1 exclusive */
+    PyObject *weaklist;   /* used only when the class has `weakref` */
+    PyObject *dict;       /* used only when the class has `dict` */
+} PytlInstance;
+
+_Static_assert(sizeof(PytlInstance) == 32, "instance layout");
+_Static_assert(offsetof(PytlInstance, payload) == 0, "payload offset");
+_Static_assert(offsetof(PytlInstance, borrow) == 8, "borrow offset");
+_Static_assert(offsetof(PytlInstance, weaklist) == 16, "weaklist offset");
+_Static_assert(offsetof(PytlInstance, dict) == 24, "dict offset");
+_Static_assert(Py_RELATIVE_OFFSET == 8, "Py_RELATIVE_OFFSET");
+_Static_assert(Py_tp_token == 83, "Py_tp_token");
+_Static_assert(sizeof(PyCriticalSection) == 16, "PyCriticalSection");
+#else
 typedef struct {
     PyObject_HEAD
     void *payload;        /* Box<T> of the Rattle value, or NULL */
@@ -29,6 +56,7 @@ _Static_assert(sizeof(PytlInstance) == 48, "instance layout");
 _Static_assert(offsetof(PytlInstance, payload) == 16, "payload offset");
 _Static_assert(offsetof(PytlInstance, weaklist) == 32, "weaklist offset");
 _Static_assert(offsetof(PytlInstance, dict) == 40, "dict offset");
+#endif
 _Static_assert(sizeof(Py_buffer) == 80, "Py_buffer layout");
 _Static_assert(offsetof(Py_buffer, format) == 40, "Py_buffer.format");
 _Static_assert(offsetof(Py_buffer, internal) == 72, "Py_buffer.internal");
@@ -116,7 +144,40 @@ PyTypeObject *pytl_type(int which) {
 /* ---- function pointers as void* (imported once per signature, see ffi.rt) ---- */
 void *pytl_fn(void *function) { return function; }
 
-/* ---- modules: the PyModuleDef (and its PyObject header) stays in C ---- */
+/* ---- modules ---- */
+#ifdef Py_TARGET_ABI3T
+/* A submodule. The main module of a file comes from pytl_module_slots. */
+PyObject *pytl_module_create(const char *name, const char *doc) {
+    PyObject *module = PyModule_New(name);
+    if (module != NULL && doc != NULL && PyModule_SetDocString(module, doc) < 0) {
+        Py_DecRef(module);
+        return NULL;
+    }
+    return module;
+}
+
+/* What the export hook PyModExport_NAME returns. The array is made anew for each import and kept: imports of one file
+ * under two names may run at the same time. */
+void *pytl_module_slots(const char *name, const char *doc, int (*exec)(PyObject *), int gil_used) {
+    PyABIInfo_VAR(abi_info);
+    const PySlot made[] = {
+        PySlot_STATIC_DATA(Py_mod_abi, &abi_info),
+        PySlot_STATIC_DATA(Py_mod_name, (void *)name),
+        PySlot_FUNC(Py_mod_exec, exec),
+        PySlot_DATA(Py_mod_gil, gil_used ? Py_MOD_GIL_USED : Py_MOD_GIL_NOT_USED),
+        /* Classes and cells are statics of the file. */
+        PySlot_DATA(Py_mod_multiple_interpreters, Py_MOD_MULTIPLE_INTERPRETERS_NOT_SUPPORTED),
+        PySlot_STATIC_DATA(Py_mod_doc, (void *)doc),   /* left out if NULL: it is the last one */
+        PySlot_END
+    };
+    PySlot *slots = malloc(sizeof(made));
+    if (slots == NULL) return PyErr_NoMemory();
+    memcpy(slots, made, sizeof(made));
+    if (doc == NULL) slots[sizeof(made) / sizeof(made[0]) - 2] = slots[sizeof(made) / sizeof(made[0]) - 1];
+    return slots;
+}
+#else
+/* The PyModuleDef (and its PyObject header) stays in C. */
 PyObject *pytl_module_create(const char *name, const char *doc) {
     PyModuleDef *def = calloc(1, sizeof(PyModuleDef));
     if (def == NULL) return PyErr_NoMemory();
@@ -127,6 +188,7 @@ PyObject *pytl_module_create(const char *name, const char *doc) {
     def->m_size = -1;
     return PyModule_Create(def);
 }
+#endif
 
 /* ---- instances of classes ---- */
 PyObject *pytl_instance_alloc(PyTypeObject *type) {
@@ -146,6 +208,43 @@ void pytl_instance_free(PyObject *self) {
 /* GC support of classes with an instance dict (the only Python references an instance owns itself):
  * tp_traverse visits the dict and the type (instances of heap types own a reference to it), tp_clear drops
  * the dict. They are C because tp_traverse calls the `visit` function pointer CPython passes. */
+#ifdef Py_TARGET_ABI3T
+/* The Py_tp_token of every class of this file: its address leads from an instance, which may be one of a Python
+ * subclass, to the class whose data it is. */
+static char pytl_token_here;
+
+void *pytl_token(void) { return &pytl_token_here; }
+
+/* Weak, though every CPython that this flavor supports has them: an older one that is given the file under another name
+ * shall get as far as the ImportError of pytl_refuse_init. */
+#pragma weak PyType_GetBaseByToken_DuringGC
+#pragma weak PyObject_GetTypeData_DuringGC
+
+/* The collector has stopped all other threads during a traversal, and nobody else can reach what it clears. Only the
+ * _DuringGC functions may be called from tp_traverse. */
+static PytlInstance *pytl_data(PyObject *self) {
+    PyTypeObject *class = NULL;
+    if (PyType_GetBaseByToken_DuringGC(Py_TYPE(self), &pytl_token_here, &class) != 1) return NULL;
+    return PyObject_GetTypeData_DuringGC(self, class);
+}
+
+static int pytl_instance_traverse(PyObject *self, visitproc visit, void *arg) {
+    PytlInstance *data = pytl_data(self);
+    if (data != NULL) Py_VISIT(data->dict);
+    Py_VISIT((PyObject *)Py_TYPE(self));
+    return 0;
+}
+
+static int pytl_instance_clear(PyObject *self) {
+    PytlInstance *data = pytl_data(self);
+    if (data != NULL) {
+        PyObject *dict = data->dict;
+        data->dict = NULL;
+        Py_DecRef(dict);
+    }
+    return 0;
+}
+#else
 static int pytl_instance_traverse(PyObject *self, visitproc visit, void *arg) {
     Py_VISIT(((PytlInstance *)self)->dict);
     Py_VISIT((PyObject *)Py_TYPE(self));
@@ -159,6 +258,7 @@ static int pytl_instance_clear(PyObject *self) {
     Py_DecRef(dict);
     return 0;
 }
+#endif
 
 /* 0: tp_traverse, 1: tp_clear of the functions above, as slot values. */
 void *pytl_gc_slot(int which) {
@@ -186,18 +286,41 @@ PyThreadState *pytl_save_thread(int *own_exit) {
     return PyEval_SaveThread();
 }
 
+static void pytl_park(void *unused) {
+    (void)unused;
+    for (;;) pause();
+}
+
 /* PyEval_RestoreThread ends any other thread with pthread_exit while the interpreter finalizes (before
- * 3.14), which must not unwind through Rattle frames. Park such a thread instead, as 3.14 does. */
+ * 3.14), which must not unwind through Rattle frames. Park such a thread instead, as 3.14 does. The interpreter may
+ * also begin to finalize while the thread waits for the GIL in there: then pthread_exit comes as far as the cleanup
+ * handler of this frame, and that never returns. */
 void pytl_restore_thread(PyThreadState *state, int own_exit) {
-    if (!own_exit) {
-        while (pytl_is_finalizing()) pause();
+    if (Py_Version >= 0x030E0000 || own_exit) {
+        PyEval_RestoreThread(state);
+        return;
     }
+    while (pytl_is_finalizing()) pause();
+    pthread_cleanup_push(pytl_park, NULL);
     PyEval_RestoreThread(state);
+    pthread_cleanup_pop(0);
 }
 
 extern int PyGILState_Check(void) __attribute__((weak));   /* exported, but not in the limited API */
 
 int pytl_gil_check(void) { return PyGILState_Check ? PyGILState_Check() : 1; }
+
+extern PyThreadState *PyThreadState_GetUnchecked(void) __attribute__((weak));    /* since 3.13, not in the limited API */
+extern PyThreadState *_PyThreadState_UncheckedGet(void) __attribute__((weak));   /* private, before that */
+
+/* Before 3.12 the second function tells of whichever thread has the GIL, so its answer is compared with this thread's
+ * own state. In doubt the answer is 0. */
+int pytl_attached(void) {
+    if (PyThreadState_GetUnchecked) return PyThreadState_GetUnchecked() != NULL;
+    if (!_PyThreadState_UncheckedGet) return 0;
+    PyThreadState *state = _PyThreadState_UncheckedGet();
+    return state != NULL && state == PyGILState_GetThisThreadState();
+}
 
 /* ---- the C stack, as CPython 3.14 and later see it (Rattle build only) ----
  * From 3.14 on, CPython compares the stack pointer with limits it keeps per thread: below them it raises
@@ -231,6 +354,44 @@ typedef struct {
 _Static_assert(sizeof(PytlEntry) == 32, "PytlEntry");
 
 static pthread_key_t pytl_stack_key;
+#ifdef Py_TARGET_ABI3T
+static atomic_int pytl_stack_ready;   /* set after the key; several modules of the file may be imported at once */
+
+/* 0, or -1 with an exception set. Threads that come here together agree on the key that is in the dict first. */
+static int pytl_stack_init(void) {
+    if (atomic_load(&pytl_stack_ready)) return 0;
+    PyObject *shared = PyInterpreterState_GetDict(PyInterpreterState_Get());   /* borrowed; it is never replaced */
+    PyObject *name = PyUnicode_InternFromString(PYTL_STACK_KEY);
+    PyObject *number = NULL, *kept = NULL;
+    pthread_key_t key;
+    int made = 0;
+    if (shared == NULL || name == NULL || PyDict_GetItemRef(shared, name, &kept) < 0) goto done;
+    if (kept == NULL) {
+        made = pthread_key_create(&key, free) == 0;
+        if (!made) {
+            PyErr_NoMemory();
+            goto done;
+        }
+        number = PyLong_FromSsize_t((Py_ssize_t)key);
+        if (number == NULL) goto done;
+        int found = PyDict_SetDefaultRef(shared, name, number, &kept);
+        if (found < 0) goto done;
+        if (found == 0) made = 0;   /* ours is the one */
+    }
+    long chosen = PyLong_AsLong(kept);
+    if (chosen == -1 && PyErr_Occurred()) goto done;
+    pytl_stack_key = (pthread_key_t)chosen;   /* the same number, whichever thread stores it */
+    atomic_store(&pytl_stack_ready, 1);
+done:
+    if (made) pthread_key_delete(key);
+    Py_DecRef(kept);
+    Py_DecRef(number);
+    Py_DecRef(name);
+    if (atomic_load(&pytl_stack_ready)) return 0;
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_SystemError, "pyttle: no interpreter dict");
+    return -1;
+}
+#else
 static int pytl_stack_ready;
 
 /* 0, or -1 with an exception set. */
@@ -259,6 +420,7 @@ fail:
     if (!PyErr_Occurred()) PyErr_SetString(PyExc_SystemError, "pyttle: no interpreter dict");
     return -1;
 }
+#endif
 
 /* `limit` is the lowest address that Rattle code may use of the stack we are on. */
 __attribute__((visibility("hidden"), used)) int pytl_stack_enter_at(PytlEntry *entry, uintptr_t limit) {
@@ -302,12 +464,14 @@ void pytl_stack_leave(const PytlEntry *entry) {
 }
 
 /* ---- the interpreters that a module runs on ---- */
-/* 0: running interpreter's version, 1: version of the headers, 2: sizeof(PyObject) */
+/* 0: running interpreter's version, 1: version of the headers, 2: sizeof(PyObject), or 0 where it is opaque */
 unsigned long pytl_abi(int which) {
     switch (which) {
     case 0: return Py_Version;
     case 1: return PY_VERSION_HEX;
+#ifndef Py_TARGET_ABI3T
     case 2: return sizeof(PyObject);
+#endif
     default: return 0;
     }
 }
@@ -339,14 +503,23 @@ static int pytl_refuse(const char *message) {
 /* The first thing a module's init function calls. `own_stack` is 1 in the Rattle build. Returns 0, or 1 if every entry
  * point has to call pytl_stack_enter, or -1 with an exception set, and then nothing else may be called: the
  * interpreter may have another object header than the one compiled in here, so this uses functions only. */
+#ifdef Py_TARGET_ABI3T
+#define PYTL_NEEDS_315 "pyttle: this file is built for abi3t, which needs CPython 3.15 or later"
+#endif
+
 int pytl_check_interpreter(int own_stack) {
+#ifdef Py_TARGET_ABI3T
+    if (Py_Version < 0x030F0000) return pytl_refuse(PYTL_NEEDS_315);
+#else
     if (Py_Version < 0x030B0000) return pytl_refuse("pyttle needs CPython 3.11 or later");
     PyObject *flags = PySys_GetObject("abiflags");   /* borrowed */
     const char *text = flags == NULL ? NULL : PyUnicode_AsUTF8AndSize(flags, NULL);
     if (text == NULL) PyErr_Clear();
     if (text != NULL && strchr(text, 't') != NULL) {
-        return pytl_refuse("pyttle does not support the free-threaded build");
+        return pytl_refuse("pyttle: this file is built for abi3, which free-threaded builds do not have; "
+                           "build it with --abi abi3t for CPython 3.15t or later");
     }
+#endif
     if (!own_stack || Py_Version < 0x030E0000) return 0;
     if (Py_Version >= 0x03100000 && !pytl_env_flag("PYTTLE_ALLOW_NEWER")) {
         return pytl_refuse("pyttle: CPython 3.16 and later are not yet supported by the Rattle build "
@@ -358,3 +531,11 @@ int pytl_check_interpreter(int own_stack) {
     }
     return pytl_stack_init() < 0 ? -1 : 1;
 }
+
+#ifdef Py_TARGET_ABI3T
+/* PyInit_NAME of this flavor. CPython 3.15 and later find PyModExport_NAME first. */
+PyObject *pytl_refuse_init(void) {
+    pytl_refuse(Py_Version < 0x030F0000 ? PYTL_NEEDS_315 : "pyttle: this file has no PyModExport hook for that name");
+    return NULL;
+}
+#endif

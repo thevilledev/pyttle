@@ -10,8 +10,8 @@ use pyttle::{
     ClassSpec, Element, Exc, IntoPyObject, ObjectSlot, PyBuffer, PyByteArray, PyClass, PyErr, PyModule, PyObject,
     PyResult, Python, TypeCell, ffi, pyfunctions,
 };
-use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_void};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 pyfunctions! {
     mod array_fns;
@@ -38,13 +38,13 @@ pyfunctions! {
             data: counted(count)?,
             shape: [rows as isize, cols as isize],
             strides: [(cols as isize).saturating_mul(8), 8],
-            exports: Cell::new(0),
+            exports: AtomicIsize::new(0),
         };
         value.into_pyobject(py)
     }
 
     fn exports(array: &PyObject) -> PyResult<i64> {
-        Ok(pyttle::class::payload::<FloatArray>(array)?.exports.get() as i64)
+        Ok(pyttle::class::payload::<FloatArray>(array)?.exports.load(Ordering::Relaxed) as i64)
     }
 
     /// Fills a writable float64 buffer with 0.5, 1.5, ..
@@ -244,7 +244,7 @@ pub struct FloatArray {
     data: Vec<f64>,
     shape: [isize; 2],
     strides: [isize; 2],
-    exports: Cell<isize>,
+    exports: AtomicIsize,
 }
 
 static FLOAT_ARRAY: TypeCell = TypeCell::new();
@@ -256,7 +256,7 @@ extern "C" fn float_array_dealloc(object: *mut ffi::PyObject) {
 
 extern "C" fn float_array_getbuffer(object: *mut ffi::PyObject, view: *mut ffi::Py_buffer, flags: c_int) -> c_int {
     let _stack = pyttle::stack::known();
-    // SAFETY: CPython holds the GIL while it asks for a buffer.
+    // SAFETY: CPython asks for a buffer on an attached thread.
     let py = unsafe { Python::assume_gil_acquired() };
     // SAFETY: `object` is the live exporter.
     let this = match pyttle::class::payload::<FloatArray>(unsafe { PyObject::borrowed(&object) }) {
@@ -287,14 +287,14 @@ extern "C" fn float_array_getbuffer(object: *mut ffi::PyObject, view: *mut ffi::
         ffi::Py_IncRef(object);
         (*view).obj = object;
     }
-    this.exports.set(this.exports.get() + 1);
+    this.exports.fetch_add(1, Ordering::Relaxed);
     0
 }
 
 extern "C" fn float_array_releasebuffer(object: *mut ffi::PyObject, _view: *mut ffi::Py_buffer) {
     // SAFETY: `object` is the live exporter.
     if let Ok(this) = pyttle::class::payload::<FloatArray>(unsafe { PyObject::borrowed(&object) }) {
-        this.exports.set(this.exports.get() - 1);
+        this.exports.fetch_sub(1, Ordering::Relaxed);
     }
 }
 

@@ -18,16 +18,24 @@ import pydemo
 def test_import_facts():
     assert pydemo.__name__ == "pydemo"
     assert pydemo.__doc__ == "The pyttle demo module."
-    assert pydemo.__file__.endswith(".abi3.so")
+    assert pydemo.flavor() == os.environ.get("PYEXT_ABI", pydemo.flavor())
+    assert pydemo.__file__.endswith(f".{pydemo.flavor()}.so")
 
 
-@pytest.mark.parametrize("version", ["3.13t", "3.14t", "3.15t"])
-def test_free_threaded_builds_are_refused(version):
+ABI3_REFUSAL = ("ImportError pyttle: this file is built for abi3, which free-threaded builds do not have; build it with --abi "
+                "abi3t for CPython 3.15t or later")
+ABI3T_REFUSAL = "ImportError pyttle: this file is built for abi3t, which needs CPython 3.15 or later"
+REFUSED = {"abi3": {version: ABI3_REFUSAL for version in ("3.13t", "3.14t", "3.15t")},
+           "abi3t": {version: ABI3T_REFUSAL for version in ("3.14", "3.14t")}}
+
+
+@pytest.mark.parametrize("version", REFUSED[pydemo.flavor()])
+def test_interpreters_of_the_other_flavor_are_refused(version):
     python = shutil.which(f"python{version}")
     if python is None:
         pytest.skip(f"python{version} is not installed")
-    # Through the loader, since 3.15t does not even look at an .abi3.so. Its objects have another header, so the module
-    # has to notice before it reads one.
+    # Through the loader, since most of them do not even look at a file with that suffix. For abi3 their objects have
+    # another header, so the module has to notice before it reads one.
     script = textwrap.dedent("""
         import importlib.machinery, importlib.util, sys
         loader = importlib.machinery.ExtensionFileLoader("pydemo", sys.argv[1])
@@ -40,7 +48,18 @@ def test_free_threaded_builds_are_refused(version):
     env["PYTTLE_ALLOW_NEWER"] = "1"
     result = subprocess.run([python, "-c", script, pydemo.__file__], env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, (result.returncode, result.stderr[-2000:])
-    assert result.stdout.strip() == "ImportError pyttle does not support the free-threaded build"
+    assert result.stdout.strip() == REFUSED[pydemo.flavor()][version]
+
+
+def test_sub_interpreters_are_refused():
+    interpreters = pytest.importorskip("concurrent.interpreters")
+    other = interpreters.create()
+    try:
+        with pytest.raises(interpreters.ExecutionFailed, match="pydemo does not support loading in subinterpreters"):
+            other.exec(f"import sys; sys.path.insert(0, {os.path.dirname(pydemo.__file__)!r}); import pydemo")
+    finally:
+        other.close()
+    assert pydemo.add(1, 2) == 3
 
 
 def test_constants():
@@ -90,6 +109,8 @@ def test_reimport_gives_same_class():
         assert again.Point is point
         assert again.DemoError is error
         assert again.add(1, 2) == 3
+        assert again is not saved and again.sub is saved.sub is sys.modules["pydemo.sub"]  # the init function ran once
+        assert importlib.reload(again) is again and again.Point is point
     finally:
         sys.modules["pydemo"] = saved
 

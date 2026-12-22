@@ -9,7 +9,7 @@ One page per topic. The [tutorial](../getting-started.md) is the better start if
 | [Errors](errors.md) | raising exceptions, your own exception classes and error types, warnings, panics |
 | [Conversions](conversions.md) | which Rattle type takes and gives which Python type; working with Python objects |
 | [Buffers and NumPy](buffers.md) | arrays in and out without copies |
-| [The GIL and threads](threads.md) | releasing the GIL, Ctrl-C, threads of your own, nesting depth and stack |
+| [The GIL and threads](threads.md) | releasing the GIL, Ctrl-C, threads of your own, nesting depth and stack, free-threaded Python |
 | [Memory and garbage collection](memory.md) | who owns what, reference cycles, checked mode |
 
 The Rattle code of each page is compiled, and its Python sessions are run, by `tests/docs/test_docs.py` on both

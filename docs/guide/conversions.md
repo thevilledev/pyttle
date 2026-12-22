@@ -26,7 +26,8 @@ blocks on this page are one module, `conversions` (see the [note on the first gu
 | `&T` for a frozen class `T`; `PyRef<T>`, `PyRefMut<T>` for a mutable one | an instance of `T` or of a subclass | |
 | `T` for a class `T` | | a new instance |
 | `PyBuffer<T>`, `PyBufferMut<T>` | the buffer protocol ([Buffers](buffers.md)) | |
-| `Python` | the GIL token; takes no argument | |
+| `PyShared` | any object, to be kept in a class ([Memory](memory.md#ownership)) | itself |
+| `Python` | the token `py`; takes no argument | |
 
 `f32`, `char`, the 8- and 16-bit integers and the 128-bit ones have no conversion; use a wider type or a
 buffer.

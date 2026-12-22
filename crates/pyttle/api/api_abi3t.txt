@@ -1,0 +1,9 @@
+# The functions that only the `abi3t` flavor of pyttle imports (CPython 3.15 and later, regular or free-threaded),
+# beside those of api.txt. Same format; `tools/pyapi_gen.py rt` makes crates/pyttle_ffi/src/flavor/api_abi3t.rt of it,
+# and `check --abi abi3t` checks both lists against the headers under Py_TARGET_ABI3T.
+seq|int|PyDict_GetItemRef|PyObject *p, PyObject *key, PyObject **result|p: *mut PyObject, key: *mut PyObject, result: *mut *mut PyObject|c_int|1 found (new ref), 0 missing, -1 error
+seq|PyObject *|PyList_GetItemRef|PyObject *list, Py_ssize_t index|list: *mut PyObject, index: isize|*mut PyObject|new ref
+type|PyTypeObject *|Py_TYPE|PyObject *o|o: *mut PyObject|*mut PyTypeObject|borrowed
+type|void *|PyObject_GetTypeData|PyObject *o, PyTypeObject *cls|o: *mut PyObject, cls: *mut PyTypeObject|*mut c_void|
+gil|void|PyCriticalSection_Begin|PyCriticalSection *c, PyObject *op|c: *mut PyCriticalSection, op: *mut PyObject||
+gil|void|PyCriticalSection_End|PyCriticalSection *c|c: *mut PyCriticalSection||

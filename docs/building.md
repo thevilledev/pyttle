@@ -1,6 +1,7 @@
 # Building and tools
 
 - [The two backends](#the-two-backends)
+- [The two flavors](#the-two-flavors)
 - [The rustc backend](#the-rustc-backend)
 - [The Rattle backend](#the-rattle-backend)
 - [The manifest](#the-manifest)
@@ -29,6 +30,36 @@ explains how one source serves both, and how the results differ.
 Both need Linux on x86-64, a C compiler as `cc`, and Python 3.11 to 3.15 with its headers. The Python that runs
 `tools/pyext.py` provides the headers; the module it builds runs on Python 3.11 to 3.15, whichever of them that is.
 The tools use only Python's standard library.
+
+## The two flavors
+
+A module is built for one of CPython's two stable ABIs, from the same sources and with either backend:
+
+| | `--abi abi3` | `--abi abi3t` |
+|---|---|---|
+| Runs on | CPython 3.11 to 3.15, regular builds | CPython 3.15, free-threaded (`python3.15t`) and regular |
+| Result | `build/py/shadow/MODULE.abi3.so` | `build/py/shadow-abi3t/MODULE.abi3t.so` |
+| Headers | any of those versions | Python 3.15 or later, either build |
+| Classes | any type | `Send + Sync` types ([threads](guide/threads.md#what-the-compiler-checks)) |
+
+`abi3` is what you get from a regular Python, as ever, and what you want for it: one file for all versions, and a little
+faster. `abi3t` is for free-threaded Python. To support both kinds, build both files and put them side by side: a regular
+Python prefers the `.abi3.so`, and `python3.15t` looks only at the `.abi3t.so`.
+
+```sh
+python3 tools/pyext.py build hello                                      # abi3: the running Python is a regular one
+python3.15t tools/pyext.py build hello                                  # abi3t: the running Python is free-threaded
+python3.13 tools/pyext.py build hello --abi abi3t --headers python3.15t # abi3t: said so, with another Python's headers
+python3.13 tools/pyext.py test hello --python python3.13 --python python3.15t   # each gets the flavor it needs
+```
+
+Without `--headers`, the tools take the headers of the running Python if it has the right ones, else those of the first
+`--python`, or `python3.15t` or `python3.15` on `PATH`, that does.
+
+Code that differs between the flavors goes into the file `src/flavor.rs` of a crate, under `#[cfg(feature = "abi3t")]` or
+`#[cfg(not(feature = "abi3t"))]`. It is a `.rs` file because Rattle knows such conditions only there. C files can ask for
+`#ifdef Py_TARGET_ABI3T`; the first line that they have to start with (see [below](#the-tools)) may then stand between
+`#ifndef Py_TARGET_ABI3T` and `#endif`.
 
 ## The rustc backend
 
@@ -113,19 +144,19 @@ functions, without Python (see `tools/rattle-build --test` below).
 |---|---|
 | `tools/pyext.py build NAME..` | builds extension modules |
 | `tools/pyext.py test NAME.. [-- PYTEST ARGS]` | builds them, then runs their tests and the checks below |
-| `tools/pyext.py abi NAME..` | checks that a built file imports nothing outside Python's limited API |
+| `tools/pyext.py abi NAME..` | checks that a built file imports nothing outside Python's limited API, and that its C files start with `#define Py_LIMITED_API 0x030B0000` |
 | `tools/pyext.py check-macros NAME..` | checks the size of each `pyfunctions!` and `pyclass!` invocation (40 items, 32 KiB) |
 | `tools/shadow.py check\|test [CRATE]` | runs that cargo command on the mirrored crates |
 | `tools/rattle-build CRATE` | the Rattle build, step by step; `--dry-run` prints it as a shell script |
 | `tools/rattle-build --test CRATE` | runs the `#[test]` functions of a crate without foreign imports on the Rattle build |
 | `tools/rattle-std.sh CHECKOUT DIR` | makes the folder for `RATTLE_STD` |
 | `tools/lint_rt.py crates examples` | checks the language subset that both compilers accept, `SAFETY:` comments, and explicit panics; `--rules` lists the rules |
-| `tools/pyapi_gen.py check\|rt` | checks the list of imported C functions against Python's headers, or regenerates `crates/pyttle_ffi/src/api.rt` from it |
+| `tools/pyapi_gen.py check\|rt` | checks the list of imported C functions against Python's headers, or regenerates `crates/pyttle_ffi/src/api.rt` from it (and the same for `abi3t`) |
 | `tools/check.sh` | runs all checks and tests |
 | `tools/prove.py [CRATE..]` | proves the crates with `proved = true` ([Proofs](#proofs)) |
 
 Run them with `python3` (the two `.sh` files with `sh`). `NAME` is a crate, or a folder with crates:
-`tools/pyext.py test examples`. Useful options of `tools/pyext.py`: `--backend`, `--release`, `--checked`
+`tools/pyext.py test examples`. Useful options of `tools/pyext.py`: `--backend`, `--abi`, `--release`, `--checked`
 ([checked mode](guide/memory.md#checked-mode)), `--python PATH` (the Python that runs the tests; repeat it for several),
 `--no-build`, `--dry-run`. The tools run compilers under `nice -n 15`; `--no-nice` turns that off.
 
@@ -138,9 +169,9 @@ Run them with `python3` (the two `.sh` files with `sh`). `NAME` is a crate, or a
 | `RATTLE_PROOFS` | the library proofs for `tools/prove.py` | `build/rattle/library-proofs` |
 | `PYEXT_BACKEND` | the backend when `--backend` is not given | `shadow` |
 | `PYTHON_REF` | the Python that runs the tests when `--python` is not given | the one that runs the tool |
-| `PYEXT_OUT` | where built modules go, one folder per backend | `build/py` |
-| `RATTLE_OUT` | where the Rattle build keeps its files | `build/rattle` |
-| `SHADOW_TARGET_DIR` | cargo's target folder | `build/shadow/target` |
+| `PYEXT_OUT` | where built modules go, one folder per backend and flavor | `build/py` |
+| `RATTLE_OUT` | where the Rattle build keeps its files (`abi3t`: in a folder of that name below it) | `build/rattle` |
+| `SHADOW_TARGET_DIR` | cargo's target folder (`abi3t`: in a folder of that name below it) | `build/shadow/target` |
 | `CC` | the C compiler of the Rattle backend | `cc` |
 
 Two more matter when a module is imported: `PYTTLE_CHECKED=1` turns on [checked mode](guide/memory.md#checked-mode), and
@@ -153,8 +184,9 @@ Setting the three output folders to private ones lets several builds run side by
 `tools/pyext.py test NAME` runs, each file in a process of its own:
 
 - `test_*.py` in the crate's folder, in its `tests` folder, and in the folder `tests/py/<NAME>` of the workspace;
-- `tests/py/test_abi.py` of this repository: the symbol audit, the import with warnings as errors, and the import on
-  each `python3.11` to `python3.15` that is installed;
+- `tests/py/test_abi.py` of this repository: the symbol audit, the import with warnings as errors, that the GIL stays off
+  on a free-threaded Python, and the import on each `python3.11` to `python3.15` (`abi3t`: `python3.15` and `python3.15t`)
+  that is installed;
 - `tests/py/test_demo.py`, if the crate has a `demo.py`: it runs and prints what the README beside it shows.
 
 The Python needs pytest, and numpy for the array tests. To test on other Python versions, use `--python`, once for
@@ -164,11 +196,16 @@ each; one that has no pytest borrows that of the running one:
 python3 tools/pyext.py test pydemo                                        # the suite of the framework
 python3 tools/pyext.py test pydemo --backend rattle --checked
 python3 tools/pyext.py test pydemo --no-build --python python3.11         # the same file on another Python
-python3 tools/pyext.py test pydemo examples --python python3.13 --python python3.14 --python python3.15
+python3 tools/pyext.py test pydemo examples --python python3.13 --python python3.14 --python python3.15t
 python3 -m pytest                                                         # the tests of the tools and of these pages
 ```
 
-`PYTHONS="python3.11 python3.14" sh tools/check.sh` adds these versions to the tests of the extensions.
+`PYTHONS="python3.11 python3.14 python3.15t" sh tools/check.sh` adds these versions to the tests of the extensions. Each
+gets the flavor it needs. `--abi abi3t` tests that flavor on a regular Python 3.15 as well.
+
+`tests/py/pydemo/test_free_threading.py` lets many threads loose on the same objects, for a second per test where there is no
+GIL. `PYTTLE_RACE_SECONDS=30` makes it more thorough. The tests of these pages use `python3.15t`, if it is on `PATH`, to show
+that the code works there too; `PYTHON_ABI3T` names another one, such as one that has NumPy.
 
 `test_binding.py` also compares the argument binder with Python's own on random calls, if `hypothesis` is installed.
 
@@ -259,8 +296,8 @@ break the code.
 
 ## Shipping a module
 
-The `.abi3.so` is self-contained: copy it to where Python finds it (a folder on `sys.path`, a package). There is no
-support for building wheels. The file contains the standard library of its compiler; [NOTICE](../NOTICE) lists whose
+The `.abi3.so` is self-contained: copy it to where Python finds it (a folder on `sys.path`, a package), and the `.abi3t.so`
+beside it if you build one. There is no support for building wheels. The file contains the standard library of its compiler; [NOTICE](../NOTICE) lists whose
 notices apply when you distribute it.
 
 ## When something goes wrong
@@ -271,6 +308,11 @@ notices apply when you distribute it.
 | `no compiler at ..`, `no standard library at ..` | `RATTLE` or `RATTLE_STD` is not set, or names the wrong place |
 | `ModuleNotFoundError` | the folder of the backend you built is not on `PYTHONPATH` |
 | `dynamic module does not define module export function` | `pymodule!` spells another name than the manifest's `modules` |
+| `ModuleNotFoundError` .. `was found for a different Python version` | an `.abi3.so` on a free-threaded Python, which looks for `.abi3t.so`: see [the two flavors](#the-two-flavors) |
+| `this file is built for abi3, which free-threaded builds do not have` | the same |
+| `Cell<..> cannot be shared between threads safely`, `needs an impl of ThreadSafe` | a class that is not made for threads, built for `abi3t`: see [threads](guide/threads.md#what-the-compiler-checks) |
+| `the compiler cannot check for threads. Say in pymodule!` | a crate with `unsafe` code or C files, built for `abi3t`: see [threads](guide/threads.md#what-is-up-to-you) |
+| `The global interpreter lock (GIL) has been enabled to load module` | the module says `gil_used = true` |
 | the old code still runs | a Python process keeps the module it has imported: start a new one |
 | `recursion limit reached while expanding` | the crate root lacks `#![recursion_limit = "512"]` |
 | `no library proofs at ..` | `tools/prove.py --prepare` was not run for this compiler, or `RATTLE_PROOFS` names the wrong place |

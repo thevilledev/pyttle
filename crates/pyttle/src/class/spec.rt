@@ -26,12 +26,12 @@ pub struct ClassSpec {
     pub doc: &'static str,
     /// Python code may subclass it (`Py_TPFLAGS_BASETYPE`).
     pub subclass: bool,
-    /// Instances can be weakly referenced (the weak list at offset 32).
+    /// Instances can be weakly referenced (the weak list of `ffi::PytlInstance`).
     pub weakref: bool,
-    /// Instances have a `__dict__` (at offset 40).
+    /// Instances have a `__dict__` (of `ffi::PytlInstance`).
     pub dict: bool,
     /// A mutable class: its value is reached only through `class::borrow` / `borrow_mut`, which count
-    /// themselves in the borrow flag at offset 24, so `&mut self` methods never alias another borrow.
+    /// themselves in the borrow flag, so `&mut self` methods never alias another borrow.
     pub mutable: bool,
     /// `Py_TPFLAGS_IMMUTABLETYPE`: class attributes cannot be assigned. Special methods then need native
     /// slots, since the generic path assigns them on the finished type.
@@ -48,11 +48,12 @@ pub struct ClassSpec {
     pub methods: Vec<ffi::PyMethodDef>,
     /// Properties without the terminator.
     pub getset: Vec<ffi::PyGetSetDef>,
-    /// Extra members (e.g. `{"_ptr", Py_T_PYSSIZET, 16, Py_READONLY}`), without the terminator.
+    /// Extra members, without the terminator. `member` makes them.
     pub members: Vec<ffi::PyMemberDef>,
     /// Extra slots, appended as given; pointers come from `ffi::fn_*`.
     pub slots: Vec<ffi::PyType_Slot>,
-    /// `Py_tp_base`: a type object that the caller keeps alive and whose instances share this layout.
+    /// `Py_tp_base`: a type object that the caller keeps alive and whose instances share this layout (`abi3`), or keep
+    /// their own data in front of this class's (`abi3t`, where a base with `dict` or `weakref` needs them here too).
     pub base: Option<*mut ffi::PyTypeObject>,
     /// Names of methods that fill a slot of the type and are assigned again once it exists.
     pub dunders: Vec<*const c_char>,
@@ -169,7 +170,7 @@ impl ClassSpec {
         }
     }
 
-    /// A member at a fixed offset of the instance, e.g. the payload address at offset 16.
+    /// A member at a fixed offset of `ffi::PytlInstance`, e.g. the payload address at `ffi::INSTANCE_PAYLOAD_OFFSET`.
     pub fn member(&mut self, name: &'static str, type_code: c_int, offset: isize, readonly: bool, doc: &'static str) {
         let (c_name, c_doc) = match (names::checked(name), names::doc(doc)) {
             (Ok(c_name), Ok(c_doc)) => (c_name, c_doc),
@@ -178,7 +179,7 @@ impl ClassSpec {
                 return;
             }
         };
-        let flags = if readonly { ffi::Py_READONLY } else { 0 };
+        let flags = ffi::INSTANCE_MEMBER_FLAG | if readonly { ffi::Py_READONLY } else { 0 };
         self.members.push(ffi::PyMemberDef { name: c_name, type_code, offset, flags, doc: c_doc });
     }
 

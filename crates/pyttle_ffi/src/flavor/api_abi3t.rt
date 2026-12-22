@@ -1,0 +1,20 @@
+#![dialect(Rust)]
+// GENERATED from api/api_abi3t.txt by tools/pyapi_gen.py rt. Do not edit: change api_abi3t.txt and run it again.
+//
+// The 6 functions of the stable ABI for free-threaded builds (3.15) that only abi3t imports. Every one is a real
+// exported symbol: no macro, no variadic function, no data symbol.
+
+use crate::{PyCriticalSection, PyObject, PyTypeObject};
+use std::ffi::{c_int, c_void};
+
+unsafe extern "C" {
+    // Tuples, lists, dicts, sequences, iterators, slices
+    pub fn PyDict_GetItemRef(p: *mut PyObject, key: *mut PyObject, result: *mut *mut PyObject) -> c_int;
+    pub fn PyList_GetItemRef(list: *mut PyObject, index: isize) -> *mut PyObject;
+    // Types
+    pub fn Py_TYPE(o: *mut PyObject) -> *mut PyTypeObject;
+    pub fn PyObject_GetTypeData(o: *mut PyObject, cls: *mut PyTypeObject) -> *mut c_void;
+    // GIL and interpreter state
+    pub fn PyCriticalSection_Begin(c: *mut PyCriticalSection, op: *mut PyObject);
+    pub fn PyCriticalSection_End(c: *mut PyCriticalSection);
+}

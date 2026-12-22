@@ -2,13 +2,14 @@
 
 tools/pyext.py test runs this file for every extension, also for those of other workspaces. It checks the module
 of PYEXT_NAME (default pydemo) of the workspace PYEXT_WORKSPACE (default this repository) on PYEXT_BACKEND
-(default shadow). Skipped when that file has not been built.
+(default shadow) in the flavor PYEXT_ABI (default abi3). Skipped when that file has not been built.
 """
 
 import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -19,11 +20,14 @@ NAME = os.environ.get("PYEXT_NAME", "pydemo")
 BACKEND = os.environ.get("PYEXT_BACKEND", "shadow")
 
 sys.path.insert(0, str(ROOT / "tools"))
+from flavors import FLAVORS  # noqa: E402
 from rattle_manifest import load  # noqa: E402
 
 MODULE = (load(WORKSPACE).get(NAME, {}).get("modules") or [NAME])[0]
 PY_ROOT = Path(os.environ["PYEXT_OUT"]).resolve() if os.environ.get("PYEXT_OUT") else WORKSPACE / "build" / "py"
-BUILT = PY_ROOT / BACKEND / f"{MODULE}.abi3.so"
+FLAVOR = FLAVORS[os.environ.get("PYEXT_ABI", "abi3")]
+BUILT = FLAVOR.beside(PY_ROOT / BACKEND) / f"{MODULE}{FLAVOR.suffix}"
+VERSIONS = {"abi3": ["3.11", "3.12", "3.13", "3.14", "3.15"], "abi3t": ["3.15", "3.15t"]}[FLAVOR.name]
 pytestmark = pytest.mark.skipif(not BUILT.is_file(), reason=f"{BUILT} is not built")
 
 
@@ -34,13 +38,13 @@ def run(python, *options, code, **extra):
 
 
 def test_symbol_audit():
-    result = subprocess.run([sys.executable, ROOT / "tools" / "pyext.py", "abi", NAME, "--backend", BACKEND],
+    result = subprocess.run([sys.executable, ROOT / "tools" / "pyext.py", "abi", NAME, "--backend", BACKEND, "--abi", FLAVOR.name],
                             capture_output=True, text=True, cwd=WORKSPACE, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_file_is_named_after_the_first_module():
-    assert BUILT.name == f"{MODULE}.abi3.so"
+    assert BUILT.name == f"{MODULE}.{FLAVOR}.so"
 
 
 def test_import_with_warnings_as_errors():
@@ -54,7 +58,15 @@ def test_import_in_dev_mode():
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("version", ["3.11", "3.12", "3.13", "3.14", "3.15"])
+@pytest.mark.skipif(not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="not a free-threaded build")
+def test_the_gil_stays_off():
+    """A module that needs the GIL would turn it on, and Python would warn: an error here."""
+    result = run(sys.executable, "-W", "error", code=f"import sys, {MODULE}; print(sys._is_gil_enabled())")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False"
+
+
+@pytest.mark.parametrize("version", VERSIONS)
 def test_same_file_on_every_interpreter(version):
     python = shutil.which(f"python{version}")
     if python is None:

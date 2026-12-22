@@ -3,6 +3,8 @@ the four TypeError texts as golden strings, and hypothesis twins: for each funct
 the same signature, called with random args/kwargs, must give the same value or the same exception class
 (not the same message: CPython's texts for Python functions differ)."""
 
+import gc
+
 import pytest
 
 import pydemo
@@ -213,3 +215,21 @@ def test_twins(native, twin, names):
         assert same(expected, actual), (args, kwargs, expected, actual)
 
     check()
+
+
+def test_keyword_values_outlive_the_dict_they_came_in():
+    """A conversion that runs Python code may empty the dict that the constructor was called with."""
+    class Second:
+        def __float__(self):
+            return 2.0
+
+    class First:
+        def __float__(self):
+            keywords.clear()
+            gc.collect()
+            return 1.0
+
+    for _ in range(50):
+        keywords = {"x": First(), "y": Second()}
+        point = pydemo.call_kw(pydemo.Point, (), keywords)
+        assert (point.x, point.y) == (1.0, 2.0) and not keywords

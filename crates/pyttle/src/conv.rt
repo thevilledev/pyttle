@@ -88,7 +88,7 @@ crate::__pyt_seq_item!(PyObject);
 
 impl<'a> FromPyObject<'a> for Python {
     fn extract(_object: &'a PyObject) -> PyResult<Python> {
-        // SAFETY: an argument is being converted, so a trampoline holding the GIL is running.
+        // SAFETY: an argument is being converted, so a trampoline is running on this thread.
         Ok(unsafe { Python::assume_gil_acquired() })
     }
 

@@ -14,6 +14,9 @@ $SHADOW_TARGET_DIR, default build/shadow/target) and runs cargo there. Needs car
     tools/shadow.py build --release hello  # cargo build --release -p hello
     tools/shadow.py sync                   # only regenerate build/shadow
 
+`--abi abi3t` does the same for the flavor abi3t (tools/flavors.py), in build/shadow-abi3t (or abi3t/ below
+$SHADOW_TARGET_DIR). `--include DIR` names the folder of Python.h, by default that of the running Python.
+
 The workspace is the nearest rattle.toml at or above the current folder, else this repository's.
 Python extensions are normally built with `tools/pyext.py`, which calls this tool.
 
@@ -32,6 +35,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from flavors import ABI3, FLAVORS
 from rattle_manifest import ManifestError, c_sources, closure, find_root, load
 
 EDITION = "2024"
@@ -78,11 +82,12 @@ def python_config():
     return sysconfig.get_paths()["include"]
 
 
-def sync(root, only=None):
+def sync(root, only=None, flavor=ABI3, include=None):
     """Mirrors the crates. With `only`, sources are refreshed just for that crate and its dependencies,
     so that concurrent runs on different crates leave each other's files alone."""
     crates = load(root)
-    shadow = root / "build" / "shadow"
+    shadow = flavor.beside(root / "build" / "shadow")
+    c_flags = "".join(f'"{flag}", ' for flag in ["-c", "-O2", "-fPIC", *flavor.defines, "-I", str(include or python_config())])
     refreshed = set(closure(crates, only)) if only else set(crates)
     members = []
     for name, spec in crates.items():
@@ -117,6 +122,7 @@ def sync(root, only=None):
         else:
             manifest += '[lib]\npath = "src/lib.rs"\n\n'
         manifest += f"[dependencies]\n{deps}"
+        manifest += "\n[features]\n" + ("" if flavor.default else f'default = ["{flavor.name}"]\n') + "abi3t = []\n"
         manifest += "\n[lints.rust]\nunused = \"allow\"\n"
 
         shims = c_sources(root, crates, name) if kind == "pyext" else []
@@ -131,7 +137,7 @@ fn main() {{
         println!("cargo:rerun-if-changed={{source}}");
         let object = format!("{{out}}/csrc{{index}}.o");
         let status = Command::new("cc")
-            .args(["-c", "-O2", "-fPIC", "-I", "{python_config()}", source, "-o", &object])
+            .args([{c_flags}source, "-o", &object])
             .status()
             .expect("cc");
         assert!(status.success(), "cc failed on {{source}}");
@@ -160,13 +166,16 @@ def main():
     parser = argparse.ArgumentParser(description="rustc shadow build of the Rust-dialect Rattle crates")
     parser.add_argument("command", choices=["sync", "check", "build", "test", "run", "clippy"])
     parser.add_argument("--release", action="store_true")
+    parser.add_argument("--abi", choices=list(FLAVORS), default=ABI3.name)
+    parser.add_argument("--include", help="the folder of Python.h (default: that of this Python)")
     parser.add_argument("crate", nargs="?")
     parser.add_argument("rest", nargs="*", help="arguments passed on to cargo (after --)")
     args, unknown = parser.parse_known_intermixed_args()
     args.rest = unknown + args.rest
 
     try:
-        shadow = sync(find_root(), args.crate)
+        flavor = FLAVORS[args.abi]
+        shadow = sync(find_root(), args.crate, flavor, args.include)
     except ManifestError as error:
         sys.exit(f"shadow: error: {error}")
     if args.command == "sync":
@@ -178,7 +187,8 @@ def main():
     command += ["-p", args.crate] if args.crate else (["--workspace"] if args.command != "run" else [])
     command += args.rest
     # SHADOW_TARGET_DIR gives a concurrent run its own target folder, so that it doesn't wait on cargo's lock.
-    env = dict(os.environ, CARGO_TARGET_DIR=os.environ.get("SHADOW_TARGET_DIR", str(shadow / "target")))
+    chosen = os.environ.get("SHADOW_TARGET_DIR")
+    env = dict(os.environ, CARGO_TARGET_DIR=str(flavor.below(chosen) if chosen else shadow / "target"))
     return subprocess.call(command, env=env)
 
 

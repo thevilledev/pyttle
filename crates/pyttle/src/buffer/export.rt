@@ -11,8 +11,8 @@ use crate::object::PyObject;
 use crate::python::Python;
 use crate::stack;
 use pyttle_ffi::export::{ArrayData, Exportable, Layout, fill_view};
-use std::cell::Cell;
 use std::ffi::{CStr, c_int, c_void};
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 /// An exporter of owned items in C order.
 pub struct NativeArray {
@@ -20,9 +20,15 @@ pub struct NativeArray {
     buf: *mut c_void,
     layout: Layout,
     format: &'static CStr,
-    exports: Cell<isize>,
+    exports: AtomicIsize,
     data: ArrayData,
 }
+
+// SAFETY: `buf` points into `data`, which the value owns and never resizes; the rest is plain data and an atomic. The
+// items themselves are shared with whoever holds a view, on any thread, as those of a NumPy array are.
+unsafe impl Send for NativeArray {}
+// SAFETY: as above.
+unsafe impl Sync for NativeArray {}
 
 static NATIVE_ARRAY: TypeCell = TypeCell::new();
 
@@ -33,7 +39,7 @@ impl NativeArray {
         let layout = Layout::new(items.len(), std::mem::size_of::<T>(), shape).map_err(|message| PyErr::new(Exc::ValueError, message))?;
         let mut items = items;
         let buf = items.as_mut_ptr() as *mut c_void;
-        let value = NativeArray { buf, layout, format: T::format(), exports: Cell::new(0), data: T::into_data(items) };
+        let value = NativeArray { buf, layout, format: T::format(), exports: AtomicIsize::new(0), data: T::into_data(items) };
         let class = NativeArray::type_object(py)?;
         // SAFETY: the class's own type object.
         unsafe { class::new_instance::<NativeArray>(py, class, value) }
@@ -41,7 +47,7 @@ impl NativeArray {
 
     /// Views of this array that are not released yet.
     pub fn exports(&self) -> isize {
-        self.exports.get()
+        self.exports.load(Ordering::Relaxed)
     }
 
     pub fn shape(&self) -> &[isize] {
@@ -74,7 +80,7 @@ extern "C" fn dealloc(object: *mut ffi::PyObject) {
 
 extern "C" fn getbuffer(object: *mut ffi::PyObject, view: *mut ffi::Py_buffer, flags: c_int) -> c_int {
     let _stack = stack::known();
-    // SAFETY: CPython holds the GIL while it asks for a buffer.
+    // SAFETY: CPython asks for a buffer on an attached thread.
     let py = unsafe { Python::assume_gil_acquired() };
     if view.is_null() {
         return crate::callback::ret_int(py, Err(PyErr::new(Exc::BufferError, "NativeArray: NULL view")));
@@ -83,10 +89,9 @@ extern "C" fn getbuffer(object: *mut ffi::PyObject, view: *mut ffi::Py_buffer, f
     unsafe { (*view).obj = std::ptr::null_mut() };
     // SAFETY: `object` is the live exporter.
     let result = class::payload::<NativeArray>(unsafe { PyObject::borrowed(&object) }).and_then(|this| {
-        let count = this.exports.get().checked_add(1).ok_or_else(|| PyErr::new(Exc::BufferError, "too many exports"))?;
-        // SAFETY: a writable view, the exporter that owns `buf`, `layout` and `format`, and the GIL.
+        // SAFETY: a writable view, and the exporter that owns `buf`, `layout` and `format`.
         unsafe { fill_view(view, object, this.buf, &this.layout, this.format, flags) }.map_err(|message| PyErr::new(Exc::BufferError, message))?;
-        this.exports.set(count);
+        this.exports.fetch_add(1, Ordering::Relaxed);
         Ok(())
     });
     crate::callback::ret_int(py, result)
@@ -96,15 +101,15 @@ extern "C" fn releasebuffer(object: *mut ffi::PyObject, _view: *mut ffi::Py_buff
     let _stack = stack::known();
     // SAFETY: `object` is the live exporter (the view still holds its reference).
     if let Ok(this) = class::payload::<NativeArray>(unsafe { PyObject::borrowed(&object) }) {
-        this.exports.set((this.exports.get() - 1).max(0));
+        this.exports.fetch_sub(1, Ordering::Relaxed); // one per view that `getbuffer` filled
     }
 }
 
 extern "C" fn exports(object: *mut ffi::PyObject, _closure: *mut c_void) -> *mut ffi::PyObject {
     let _stack = stack::known();
-    // SAFETY: CPython holds the GIL while it calls a getter.
+    // SAFETY: CPython calls a getter on an attached thread.
     let py = unsafe { Python::assume_gil_acquired() };
     // SAFETY: `object` is the live instance of the getter call.
-    let count = class::payload::<NativeArray>(unsafe { PyObject::borrowed(&object) }).map(|this| this.exports.get() as i64);
+    let count = class::payload::<NativeArray>(unsafe { PyObject::borrowed(&object) }).map(|this| this.exports() as i64);
     crate::callback::ret(py, count)
 }

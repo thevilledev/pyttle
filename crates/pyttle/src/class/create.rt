@@ -21,6 +21,9 @@ pub fn create_type(py: Python, spec: ClassSpec) -> PyResult<PyObject> {
         return Err(error);
     }
     check_dunders(&spec)?;
+    if let Some(base) = spec.base {
+        check_base(py, base, &spec)?;
+    }
     let mut flags = ffi::Py_TPFLAGS_DEFAULT;
     if spec.subclass {
         flags |= ffi::Py_TPFLAGS_BASETYPE;
@@ -71,9 +74,29 @@ fn check_dunders(spec: &ClassSpec) -> PyResult<()> {
     Ok(())
 }
 
+/// Where a class has instance data of its own (`abi3t`), its dict and weak list replace those of the base, and nobody
+/// would release what the base keeps in its.
+fn check_base(py: Python, base: *mut ffi::PyTypeObject, spec: &ClassSpec) -> PyResult<()> {
+    if !ffi::FREE_THREADED {
+        return Ok(());
+    }
+    // SAFETY: `ClassSpec::base` is a type object that the caller keeps alive.
+    let base = unsafe { PyObject::from_borrowed_ptr(base as *mut ffi::PyObject) };
+    for (offset, has, flag) in [(c"__dictoffset__", spec.dict, "dict"), (c"__weakrefoffset__", spec.weakref, "weakref")] {
+        if !has && base.getattr(offset)?.extract::<i64>()? != 0 {
+            let message = format!("pyttle: the base class has `{}`, so this class needs it too", flag);
+            return Err(PyErr::new(Exc::TypeError, message));
+        }
+    }
+    Ok(())
+}
+
 fn build_slots(spec: ClassSpec) -> PyResult<*mut ffi::PyType_Slot> {
     let mut slots: Vec<ffi::PyType_Slot> = Vec::new();
     push(&mut slots, ffi::Py_tp_dealloc, ffi::fn_destructor(spec.dealloc));
+    if let Some((slot, value)) = ffi::class_token() {
+        push(&mut slots, slot, value);
+    }
     let doc = names::doc(spec.doc)?;
     if !doc.is_null() {
         push(&mut slots, ffi::Py_tp_doc, doc as *mut c_void);
@@ -144,12 +167,12 @@ fn push(slots: &mut Vec<ffi::PyType_Slot>, slot: c_int, pfunc: *mut c_void) {
 
 /// The member through which `PyType_FromSpec` learns where an instance keeps its weak list or dict.
 fn offset_member(name: &'static CStr, offset: isize) -> ffi::PyMemberDef {
-    ffi::PyMemberDef { name: name.as_ptr(), type_code: ffi::Py_T_PYSSIZET, offset, flags: ffi::Py_READONLY, doc: std::ptr::null() }
+    ffi::PyMemberDef { name: name.as_ptr(), type_code: ffi::Py_T_PYSSIZET, offset, flags: ffi::Py_READONLY | ffi::INSTANCE_MEMBER_FLAG, doc: std::ptr::null() }
 }
 
 extern "C" fn dict_get(object: *mut ffi::PyObject, closure: *mut c_void) -> *mut ffi::PyObject {
     let _stack = stack::known();
-    // SAFETY: CPython calls a getter with the GIL, for a live instance of a class with an instance dict.
+    // SAFETY: CPython calls a getter on an attached thread, for a live instance of a class with an instance dict.
     unsafe { ffi::PyObject_GenericGetDict(object, closure) }
 }
 

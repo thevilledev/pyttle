@@ -84,7 +84,7 @@ fn ufunc(py: Python, function: Loop, inputs: c_int, name: &'static CStr, doc: &'
 }
 
 fn ufuncs_init(py: Python, module: &PyModule) -> PyResult<()> {
-    // SAFETY: a plain C function, called with the GIL held.
+    // SAFETY: a plain C function, called on an attached thread.
     if unsafe { pynp_init() } < 0 {
         return Err(PyErr::fetch(py)); // the ImportError
     }
@@ -92,4 +92,6 @@ fn ufuncs_init(py: Python, module: &PyModule) -> PyResult<()> {
     module.add(c"lerp", ufunc(py, lerp_loop, 3, c"lerp", c"a + (b - a) * t")?)
 }
 
-pymodule!(PyInit_ufuncs, "ufuncs", "NumPy ufuncs with native inner loops.", ufuncs_init);
+// The compiler cannot check `unsafe` code and C files for threads, so this says that somebody did: the loops touch nothing
+// but their operands, and the one static of npshim.c is atomic.
+pymodule!(PyInit_ufuncs, "ufuncs", "NumPy ufuncs with native inner loops.", ufuncs_init, gil_used = false);

@@ -49,7 +49,7 @@ unsafe extern "C" {
     pub fn pytl_exc(which: c_int) -> *mut PyObject;
     /// `Py*_Type` by `PYTL_TYPE_*`. Borrowed; null if out of range.
     pub fn pytl_type(which: c_int) -> *mut PyTypeObject;
-    /// A module from a `PyModuleDef` that the shim allocates and keeps. `name` and `doc` must live forever.
+    /// A module object, not yet filled. `name` and `doc` must live forever.
     pub fn pytl_module_create(name: *const c_char, doc: *const c_char) -> *mut PyObject;
     /// `tp_alloc` of `ty`: a zeroed instance (so `payload` is null), or null with an error set.
     pub fn pytl_instance_alloc(ty: *mut PyTypeObject) -> *mut PyObject;
@@ -65,6 +65,9 @@ unsafe extern "C" {
     pub safe fn pytl_gc_slot(which: c_int) -> *mut c_void;
     /// `PyGILState_Check`, or 1 where the interpreter does not export it.
     pub safe fn pytl_gil_check() -> c_int;
+    /// 1 if the calling thread is attached to the interpreter (holds the GIL, where there is one). Unlike the check
+    /// above it never says 1 for lack of knowledge.
+    pub safe fn pytl_attached() -> c_int;
     /// `PYTL_ABI_RUNNING`: `Py_Version`; `PYTL_ABI_HEADERS`: `PY_VERSION_HEX`; `PYTL_ABI_OBJECT_SIZE`.
     pub safe fn pytl_abi(which: c_int) -> c_ulong;
     /// Refuses interpreters that the module cannot run on: -1 with an exception, and then nothing else may be called.

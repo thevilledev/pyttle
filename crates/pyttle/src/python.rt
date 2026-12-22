@@ -1,8 +1,9 @@
-//! The GIL token and the interpreter's singletons.
+//! The token of an attached thread, and the interpreter's singletons.
 
 use crate::err::{PyErr, PyResult};
 use crate::ffi;
 use crate::object::PyObject;
+use crate::shared;
 use std::ffi::{CStr, c_int, c_void};
 use std::marker::PhantomData;
 
@@ -10,7 +11,9 @@ use std::marker::PhantomData;
 pub const BORROWED_STACK: bool = true; // @rattle
 // @shadow: pub const BORROWED_STACK: bool = false;
 
-/// Proof that the calling thread was given the GIL. Zero-sized, `Copy`, neither `Send` nor `Sync`, and
+/// Proof that the calling thread is attached to the interpreter: it may use Python objects. Where there is a GIL, that
+/// means that this thread holds it. On a free-threaded build it does not: many threads are attached at once, so the
+/// token says nothing about what others do meanwhile. Zero-sized, `Copy`, neither `Send` nor `Sync`, and
 /// without a lifetime: every trampoline makes one, and user code receives it as a parameter (`py: Python`)
 /// or takes it from an object (`object.py()`).
 #[derive(Clone, Copy)]
@@ -20,7 +23,7 @@ pub struct Python {
 
 impl Python {
     /// # Safety
-    /// The calling thread holds the GIL.
+    /// The calling thread is attached to the interpreter (holds the GIL, where there is one).
     pub unsafe fn assume_gil_acquired() -> Python {
         Python { not_send: PhantomData }
     }
@@ -42,28 +45,30 @@ impl Python {
         consts::get(if value { consts::TRUE } else { consts::FALSE })
     }
 
-    /// Runs `work` with the GIL released. The closure and its result must be `Send`, which no Python
+    /// Runs `work` with the thread detached: the GIL is released, and on a free-threaded build the garbage collector does
+    /// not have to wait for this thread. The closure and its result must be `Send`, which no Python
     /// object, token, buffer or error is; it should capture locals only (not fields through `self`).
     pub fn allow_threads<R: Send, F: FnOnce() -> R + Send>(self, work: F) -> R {
         let mut own_exit: c_int = 0;
-        // SAFETY: the token says this thread holds the GIL, and the call below gives it back to this thread.
+        // SAFETY: the token says that this thread is attached, and the call below attaches it again.
         let state = unsafe { ffi::pytl_save_thread(&raw mut own_exit) };
         let result = work();
         // SAFETY: `state` and `own_exit` are what the matching save produced on this thread.
         unsafe { ffi::pytl_restore_thread(state, own_exit) };
+        shared::release_dropped(self);
         result
     }
 
     /// Runs pending signal handlers. A loop that keeps the GIL for long calls this now and then, so that
     /// Ctrl-C works; the error is the handler's exception (`KeyboardInterrupt`).
     pub fn check_signals(self) -> PyResult<()> {
-        // SAFETY: the GIL is held.
+        // SAFETY: the thread is attached.
         if unsafe { ffi::PyErr_CheckSignals() } < 0 { Err(PyErr::fetch(self)) } else { Ok(()) }
     }
 
     /// `import name`.
     pub fn import(self, name: &CStr) -> PyResult<PyObject> {
-        // SAFETY: the GIL is held and `name` is NUL-terminated.
+        // SAFETY: the thread is attached and `name` is NUL-terminated.
         unsafe { PyObject::from_owned_ptr_or_err(self, ffi::PyImport_ImportModule(name.as_ptr())) }
     }
 
