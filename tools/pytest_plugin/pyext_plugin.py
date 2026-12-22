@@ -17,4 +17,6 @@ def pytest_configure(config):
 
 def pytest_report_header(config):
     backend, checked = os.environ.get("PYEXT_BACKEND", "shadow"), os.environ.get("PYTTLE_CHECKED", "")
-    return f"pyext backend: {backend}; PYTTLE_CHECKED={checked or 'unset'}; python {sys.version.split()[0]}"
+    gil = "" if getattr(sys, "_is_gil_enabled", lambda: True)() else ", no GIL"
+    return (f"pyext backend: {backend}, {os.environ.get('PYEXT_ABI', 'abi3')}; PYTTLE_CHECKED={checked or 'unset'}; "
+            f"python {sys.version.split()[0]}{gil}")

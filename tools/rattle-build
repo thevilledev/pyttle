@@ -21,8 +21,9 @@ directory exists is built as an empty library (an empty `fn main` for a bin), as
 
 Every command runs under `nice -n 15` unless --no-nice is given.
 A step is skipped when its outputs are newer than its inputs and the compiler; --force runs every step.
+`--abi abi3t` builds the flavor abi3t of an extension (tools/flavors.py), in a folder abi3t/ below the output folder.
 Outputs: build/rattle/NAME.{rti,rtc,rtb,rtg,rts}, programs in build/rattle/bin/NAME, extensions in
-build/py/rattle/MODULE.abi3.so (MODULE = the first entry of `modules`).
+build/py/rattle/MODULE.abi3.so or build/py/rattle-abi3t/MODULE.abi3t.so (MODULE = the first entry of `modules`).
 """
 
 import argparse
@@ -37,6 +38,7 @@ from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))  # also when loaded by file path (tools/pyext.py)
+from flavors import ABI3, FLAVORS  # noqa: E402
 from rattle_manifest import ManifestError, c_sources, closure, find_root, load  # noqa: E402
 
 LIBS = ["core", "os", "access", "heap", "global", "alloc", "std"]
@@ -182,13 +184,15 @@ def default_std(root):
 
 
 class Builder:
-    def __init__(self, workspace, runner, rattle=None, std=None, out=None, release=False, force=False, link_options=None):
-        """`link_options` are passed on to `link_pyext` (`stack`, `foreign_stack` overrides)."""
+    def __init__(self, workspace, runner, rattle=None, std=None, out=None, release=False, force=False, link_options=None,
+                 flavor=ABI3):
+        """`link_options` are passed on to `link_pyext` (`stack`, `foreign_stack` overrides, `include`)."""
+        self.flavor = flavor
         self.ws, self.run, self.release, self.force = workspace, runner, release, force
         self.link_options = dict(link_options or {})
         self.rattle = Path(rattle) if rattle else default_rattle(workspace.root)
         self.std = Path(std) if std else default_std(workspace.root)
-        self.out = Path(out) if out else default_out(workspace.root)
+        self.out = flavor.below(Path(out) if out else default_out(workspace.root))
         self.prepared = False
         self.compiled = set()
         self.target = None
@@ -242,11 +246,12 @@ class Builder:
         direct = ["core", "std"] + self.ws.deps(crate)
         inputs = (self.ws.sources(crate) or [root]) + [self.file(d, e) for d in direct for e in ("rti", "rtc")]
         name = ["--crate-name", crate]
+        features = [] if self.flavor.default else ["--feature", f"{crate}/{self.flavor.name}"]
         self.run.note(f"crate {crate} ({self.ws.kind(crate)}; deps: {' '.join(direct)})")
-        self.step([self.rattle, "interface", *name, "--output", self.file(crate, "rti"), "--codegen-output",
+        self.step([self.rattle, "interface", *name, *features, "--output", self.file(crate, "rti"), "--codegen-output",
                    self.file(crate, "rtc"), *self.interfaces(direct), *MACRO_LIMITS, root],
                   [self.file(crate, "rti"), self.file(crate, "rtc")], inputs)
-        self.step([self.rattle, "bodies", *name, "--output", self.file(crate, "rtb"), "--export-output",
+        self.step([self.rattle, "bodies", *name, *features, "--output", self.file(crate, "rtb"), "--export-output",
                    self.file(crate, "rtg"), *self.interfaces(direct), *MACRO_LIMITS, root],
                   [self.file(crate, "rtb"), self.file(crate, "rtg")], inputs)
         below = LIBS + self.ws.below(crate)
@@ -285,9 +290,9 @@ class Builder:
         objects = self.objects(target)
         if kind == "pyext":
             pyext = sys.modules.get("pyext") or load_tool(TOOLS / "pyext.py", "pyext")
-            return pyext.link_pyext(target, objects, pyext.py_root(self.ws.root) / "rattle", self.release,
+            return pyext.link_pyext(target, objects, self.flavor.beside(pyext.py_root(self.ws.root) / "rattle"), self.release,
                                     runner=self.run, rattle=self.rattle, work_dir=self.out, workspace=self.ws,
-                                    **self.link_options)
+                                    flavor=self.flavor, **self.link_options)
         program = self.out / "bin" / target
         self.run.mkdir(program.parent)
         self.step([self.rattle, "link", "--unproved", "--crate-name", target, "--output", program, *objects], [program], objects)
@@ -498,6 +503,7 @@ def main(argv=None):
     parser.add_argument("--rattle", help="the compiler (default: $RATTLE, else build/rattle/compiler/rattle)")
     parser.add_argument("--std", help="the prebuilt standard library (default: $RATTLE_STD, else build/rattle/std)")
     parser.add_argument("--out", help="folder of the crate files (default: $RATTLE_OUT, else build/rattle)")
+    parser.add_argument("--abi", choices=list(FLAVORS), default=ABI3.name, help="the flavor of an extension (default: abi3)")
     parser.add_argument("--force", action="store_true", help="run every step, even when its outputs are up to date")
     parser.add_argument("--no-nice", action="store_true", help="do not run the commands under nice -n 15")
     parser.add_argument("--verbose", "-v", action="store_true", help="print each command before running it")
@@ -510,7 +516,8 @@ def main(argv=None):
     try:
         workspace = Workspace()
         runner = Runner(workspace.root, dry_run=args.dry_run, nice=not args.no_nice, verbose=args.verbose)
-        builder = Builder(workspace, runner, args.rattle, args.std, args.out, args.release, args.force)
+        builder = Builder(workspace, runner, args.rattle, args.std, args.out, args.release, args.force,
+                          flavor=FLAVORS[args.abi])
         if args.test:
             tester = Tester(builder, args.timeout, args.filter)
             return 1 if sum(tester.run_all(crate) for crate in args.crates) else 0

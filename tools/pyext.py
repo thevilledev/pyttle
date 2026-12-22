@@ -2,6 +2,7 @@
 """Builds, tests and audits Python extension crates (`kind = "pyext"` in rattle.toml) on either backend.
 
     tools/pyext.py build  NAME.. [--backend shadow|rattle] [--release]     -> build/py/<backend>/MODULE.abi3.so
+    tools/pyext.py build  NAME.. --abi abi3t ..                      -> build/py/<backend>-abi3t/MODULE.abi3t.so
     tools/pyext.py test   NAME.. [--backend ..] [--release] [--checked] [--python PATH].. [-- pytest args]
     tools/pyext.py abi    NAME.. [--backend ..]                            symbol audit of the built file
     tools/pyext.py check-macros NAME..                                     size of each binding-macro invocation
@@ -10,6 +11,12 @@
 NAME is a crate, or a folder: every extension crate at or below it (`tools/pyext.py test examples`). MODULE is
 the first entry of the crate's `modules` key (default: the crate name). The workspace is the nearest rattle.toml
 at or above the current folder, else this repository's; `build/` is made beside it.
+
+--abi is the flavor (tools/flavors.py): abi3 for the regular builds of CPython 3.11 and later, abi3t for CPython 3.15
+and later, free-threaded builds included. By default it is the one made for the interpreter: abi3t for a
+free-threaded one, else abi3. `build` goes by the Python that runs this script, `test` by each --python, so one run
+can test abi3 on some and abi3t on others. The headers are those of the running Python if they serve for the flavor,
+else of the first --python or python3.X on PATH that has such; --headers PYTHON chooses one.
 
 shadow (the default, or $PYEXT_BACKEND): rustc and cargo through `tools/shadow.py`, then the cdylib is copied to
 build/py/shadow/MODULE.abi3.so.
@@ -32,13 +39,18 @@ import shlex
 import shutil
 import subprocess
 import sys
-import sysconfig
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TOOLS))  # also when loaded by file path
+from flavors import ABI3, ABI3T, FLAVORS, Interpreter  # noqa: E402
+
 SHARED_TESTS = TOOLS.parent / "tests" / "py"  # run for every extension, of this workspace or another
 PLUGIN = TOOLS / "pytest_plugin"  # a folder of its own, so that a test process sees no other tool on its path
 LIMITED_API_LINE = "#define Py_LIMITED_API 0x030B0000"
+# How a C file that has code for abi3t alone may start instead. (One that starts with the line above is compiled for abi3t
+# too, against the API of 3.11.)
+LIMITED_API_LINES = ["#ifndef Py_TARGET_ABI3T", LIMITED_API_LINE, "#endif"]
 DEFAULT_STACK, DEFAULT_FOREIGN_STACK = 16777216, 4194304
 MAX_ITEMS, MAX_INVOCATION_BYTES, DEFAULT_MACRO_STEPS = 40, 32768, 4194304
 BINDING_MACROS = ("pyfunctions", "pyclass", "pymethods")
@@ -47,9 +59,11 @@ BINDING_MACROS = ("pyfunctions", "pyclass", "pymethods")
 SHIM_DATA = {"_Py_NoneStruct", "_Py_TrueStruct", "_Py_FalseStruct", "_Py_NotImplementedStruct", "_Py_EllipsisObject", "Py_Version"}
 SHIM_IMPORTS = {"PyModule_Create2", "PyType_GetSlot", "PyType_GenericAlloc", "PyErr_NoMemory", "PyEval_SaveThread",
                 "PyEval_RestoreThread", "Py_DecRef", "PyThreadState_Get", "PyInterpreterState_Get",
-                "PyInterpreterState_GetDict", "PySys_GetObject"}
+                "PyInterpreterState_GetDict", "PySys_GetObject", "PyGILState_GetThisThreadState"}
+SHIM_IMPORTS_ABI3T = {"PyModule_New", "PyModule_SetDocString", "PyObject_GetTypeData_DuringGC", "PyDict_SetDefaultRef",
+                      "PyType_GetBaseByToken_DuringGC", "Py_GetConstantBorrowed"}
 WEAK = {"Py_IsFinalizing", "_Py_IsFinalizing", "PyGILState_Check", "PyUnstable_ThreadState_SetStackProtection",
-        "PyUnstable_ThreadState_ResetStackProtection"}
+        "PyUnstable_ThreadState_ResetStackProtection", "PyThreadState_GetUnchecked", "_PyThreadState_UncheckedGet"}
 DATA_PATTERN = re.compile(r"PyExc_\w+|Py\w*_Type")
 PYTEST_PACKAGES = ["pytest", "_pytest", "pluggy", "iniconfig", "packaging", "pygments", "py.py"]
 
@@ -107,37 +121,114 @@ def module_names(workspace, name):
     return [str(module) for module in modules]
 
 
-def output_path(workspace, name, backend):
-    return py_root(workspace.root) / backend / f"{module_names(workspace, name)[0]}.abi3.so"
+def output_path(workspace, name, backend, flavor=ABI3):
+    return flavor.beside(py_root(workspace.root) / backend) / f"{module_names(workspace, name)[0]}{flavor.suffix}"
 
 
-def python_include():
-    return sysconfig.get_paths()["include"]
+def interpreter(path):
+    try:
+        return Interpreter.of(path)
+    except OSError as error:
+        raise BuildError(str(error))
+
+
+def flavor_for(args, python):
+    """--abi, else what the interpreter needs; an error if it cannot run that."""
+    flavor = FLAVORS[args.abi] if args.abi else python.flavor()
+    if python.loads(flavor):
+        return flavor
+    if flavor.free_threaded:
+        why = ("a free-threaded build before 3.15 has no stable ABI" if python.free_threaded
+               else "abi3t needs CPython 3.15 or later")
+    else:
+        why = "a free-threaded build does not load abi3" if python.free_threaded else "pyttle needs CPython 3.11 or later"
+    raise BuildError(f"{python} cannot run a module for {flavor}: {why}")
+
+
+def headers_for(args, flavor):
+    """The interpreter whose Python.h serves for this flavor."""
+    if args.headers:
+        chosen = interpreter(shutil.which(args.headers) or args.headers)
+        if not chosen.compiles(flavor):
+            raise BuildError(f"--headers: {chosen} " + (f"has no Python.h in {chosen.include}" if not chosen.has_headers()
+                                                        else f"has no headers for {flavor}"))
+        return chosen
+    running = interpreter(sys.executable)
+    if running.compiles(flavor):
+        return running
+    for name in [*(args.python or []), *(f"python3.{minor}{t}" for minor in range(15, 20) for t in ("t", ""))]:
+        found = shutil.which(name)
+        if found and interpreter(found).compiles(flavor):
+            return interpreter(found)
+    if running.loads(flavor):
+        raise BuildError(f"no Python.h in {running.include}: install the development headers of {sys.executable} "
+                         f"(Debian and Ubuntu: python3-dev)")
+    needed = "CPython 3.15 or later" if flavor.free_threaded else "a regular build of CPython 3.11 or later"
+    raise BuildError(f"{flavor} needs the headers of {needed}, and {running} is not: name one with --headers PYTHON")
 
 
 # ---- build -------------------------------------------------------------------------------------------------
 
 
-def api_check(workspace, runner, name):
+def undeclared_unsafe(workspace, name):
+    """Why the compiler cannot vouch for this extension without a GIL, as `file:line: what`, or None. pyttle's own crates
+    are left out."""
+    lint = _load("lint_rt", TOOLS / "lint_rt.py")
+    for crate in workspace.order(name):
+        if crate in ("pyttle", "pyttle_ffi"):
+            continue
+        for source in workspace.spec(crate).get("csrc", []):
+            return f"{source}: a C file"
+        for path in workspace.sources(crate):
+            code, _ = lint.mask(path.read_text(encoding="utf-8", errors="replace"))
+            for m in re.finditer(r"\bunsafe\b", code):
+                if not code[: m.start()].rstrip().endswith("#["):  # #[unsafe(no_mangle)]
+                    return f"{path}:{code.count(chr(10), 0, m.start()) + 1}: `unsafe`"
+    return None
+
+
+def check_gil_used(workspace, name):
+    """abi3t: a module says by default that it works without the GIL, on the word of the compiler. Code that no compiler
+    checks needs the word of its author: `gil_used = ..` in every `pymodule!`."""
+    lint = _load("lint_rt", TOOLS / "lint_rt.py")
+    silent = []
+    for path in workspace.sources(name):
+        code, _ = lint.mask(path.read_text(encoding="utf-8", errors="replace"))
+        for m in re.finditer(r"\bpymodule\s*!\s*\(", code):
+            if not re.search(r"\bgil_used\s*=", code[m.end() : matching(code, m.end() - 1)]):
+                silent.append(f"{path}:{code.count(chr(10), 0, m.start()) + 1}")
+    found = undeclared_unsafe(workspace, name) if silent else None
+    if found:
+        raise BuildError(f"{found}, which the compiler cannot check for threads. Say in `pymodule!` ({', '.join(silent)}) "
+                         f"whether `{name}` works without the GIL: `gil_used = false` if you made sure of it, `gil_used = "
+                         f"true` if not (docs/guide/threads.md)")
+
+
+def api_check(workspace, runner, name, flavor, headers):
     """pyapi_gen.py check, for extensions built on pyttle (on either backend: the import list is shared), with
     the abi.txt files of an extension outside this repository."""
-    if not runner.dry_run and not (Path(python_include()) / "Python.h").is_file():
-        raise BuildError(f"no Python.h in {python_include()}: install the development headers of {sys.executable} "
-                         f"(Debian and Ubuntu: python3-dev)")
     if "pyttle" in workspace.order(name):
         lists = [source.parent / "abi.txt" for source in workspace.csrc(name)]
         extra = [path for path in lists if path.is_file() and not path.is_relative_to(TOOLS.parent)]
-        runner.run([sys.executable, TOOLS / "pyapi_gen.py", "check", *extra])
+        runner.run([headers.path, TOOLS / "pyapi_gen.py", "check", *([] if flavor.default else ["--abi", flavor]), *extra])
 
 
-def build_shadow(workspace, runner, name, release):
+def build_shadow(workspace, runner, name, release, flavor, headers):
     pyext_spec(workspace, name)
-    target = Path(os.environ.get("SHADOW_TARGET_DIR") or workspace.root / "build" / "shadow" / "target")
-    target = target if target.is_absolute() else workspace.root / target
-    env = dict(os.environ, SHADOW_TARGET_DIR=str(target))
-    runner.run([sys.executable, TOOLS / "shadow.py", *(["--release"] if release else []), "build", name], env=env)
+    chosen = os.environ.get("SHADOW_TARGET_DIR")
+    env = dict(os.environ)
+    if chosen:
+        chosen = Path(chosen) if Path(chosen).is_absolute() else workspace.root / chosen
+        env["SHADOW_TARGET_DIR"] = str(chosen)
+    target = flavor.below(chosen) if chosen else flavor.beside(workspace.root / "build" / "shadow") / "target"
+    options = ["--release"] if release else []
+    if not flavor.default:
+        options += ["--abi", flavor]
+    if headers.path != sys.executable:
+        options += ["--include", headers.include]
+    runner.run([sys.executable, TOOLS / "shadow.py", *options, "build", name], env=env)
     built = target / ("release" if release else "debug") / f"lib{name}.so"
-    destination = output_path(workspace, name, "shadow")
+    destination = output_path(workspace, name, "shadow", flavor)
     runner.mkdir(destination.parent)
     if runner.dry_run:
         runner.emit(f"cp {shlex.quote(runner.show(built))} {shlex.quote(runner.show(destination))}")
@@ -152,11 +243,11 @@ def build_shadow(workspace, runner, name, release):
 
 
 def link_pyext(name, objects, out_dir, release, *, runner=None, rattle=None, work_dir=None, workspace=None,
-               stack=None, foreign_stack=None):
+               stack=None, foreign_stack=None, flavor=ABI3, include=None):
     """The extension tail of a Rattle build (recipe C): imports object, image, `link --image`.
 
     `objects` are the crate objects in link order (or the one whole-program object of a release build);
-    the result is `out_dir/MODULE.abi3.so`. `release` changes nothing here: the objects carry the level.
+    the result is `out_dir/MODULE` with the flavor's suffix. `include` is the folder of Python.h. `release` changes nothing here: the objects carry the level.
     The image is relinked only when the import/export names, the Python headers or a C file change."""
     workspace = workspace or Workspace()
     runner = runner or Runner(workspace.root)
@@ -165,7 +256,8 @@ def link_pyext(name, objects, out_dir, release, *, runner=None, rattle=None, wor
     spec = pyext_spec(workspace, name)
     stack = stack or int(spec.get("stack", DEFAULT_STACK))
     foreign_stack = foreign_stack or int(spec.get("foreign_stack", DEFAULT_FOREIGN_STACK))
-    output = Path(out_dir) / f"{module_names(workspace, name)[0]}.abi3.so"
+    include = include or interpreter(sys.executable).include
+    output = Path(out_dir) / f"{module_names(workspace, name)[0]}{flavor.suffix}"
     imports, image, names = work / f"{name}.imports.o", work / f"{name}.image.so", work / f"{name}.image.names"
     csrc = workspace.csrc(name)
     runner.note(f"extension {name}: imports, image, link -> {runner.show(output)}")
@@ -173,13 +265,13 @@ def link_pyext(name, objects, out_dir, release, *, runner=None, rattle=None, wor
     runner.run([rattle, "imports", "--crate-name", name, "--output", imports, *objects])
     symbols = "" if runner.dry_run else subprocess.run(["nm", "-P", imports], capture_output=True, text=True).stdout
     symbols = "\n".join(sorted(line.split()[0] for line in symbols.splitlines() if line.strip()))
-    current = "\n".join([symbols, python_include(), *map(str, csrc)])
+    current = "\n".join([symbols, str(include), *flavor.defines, *map(str, csrc)])
     fresh = not runner.dry_run and names.is_file() and names.read_text() == current and rb.up_to_date([image], csrc)
     if fresh:
         runner.note(f"image unchanged: {runner.show(image)}")
     else:
         runner.run([os.environ.get("CC", "cc"), "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Wl,-z,nodelete",
-                    f"-I{python_include()}", imports, *csrc, "-o", image])
+                    *flavor.defines, f"-I{include}", imports, *csrc, "-o", image])
         if not runner.dry_run:
             names.write_text(current)
     runner.mkdir(output.parent)
@@ -188,13 +280,17 @@ def link_pyext(name, objects, out_dir, release, *, runner=None, rattle=None, wor
     return output
 
 
-def build(workspace, runner, args, name):
+def build(workspace, runner, args, name, flavor=None):
     pyext_spec(workspace, name)
-    api_check(workspace, runner, name)
+    flavor = flavor or FLAVORS[args.abi or interpreter(sys.executable).flavor().name]
+    headers = headers_for(args, flavor)
+    if flavor.free_threaded:
+        check_gil_used(workspace, name)
+    api_check(workspace, runner, name, flavor, headers)
     if args.backend == "shadow":
-        return build_shadow(workspace, runner, name, args.release)
-    options = {"stack": args.stack_size, "foreign_stack": args.foreign_stack}
-    builder = rb.Builder(workspace, runner, args.rattle, args.std, None, args.release, args.force, options)
+        return build_shadow(workspace, runner, name, args.release, flavor, headers)
+    options = {"stack": args.stack_size, "foreign_stack": args.foreign_stack, "include": headers.include}
+    builder = rb.Builder(workspace, runner, args.rattle, args.std, None, args.release, args.force, options, flavor)
     return builder.build(name)
 
 
@@ -215,10 +311,12 @@ def listed_names(path):
     return names
 
 
-def allowed_symbols(workspace, name):
-    allowed = SHIM_DATA | SHIM_IMPORTS | WEAK
+def allowed_symbols(workspace, name, flavor):
+    allowed = SHIM_DATA | SHIM_IMPORTS | WEAK | (SHIM_IMPORTS_ABI3T if flavor is ABI3T else set())
     if "pyttle" in workspace.order(name):
         allowed |= listed_names(workspace.folder("pyttle") / "api" / "api.txt")
+        if flavor is ABI3T:
+            allowed |= listed_names(workspace.folder("pyttle") / "api" / "api_abi3t.txt")
     for source in workspace.csrc(name):
         if (source.parent / "abi.txt").is_file():
             allowed |= listed_names(source.parent / "abi.txt")
@@ -232,35 +330,39 @@ def nm_names(path, *flags):
     return {line.split()[0].split("@")[0] for line in result.stdout.splitlines() if line.strip()}
 
 
-def abi_findings(workspace, name, backend):
+def abi_findings(workspace, name, backend, flavor=ABI3):
     """Problems of the built file; empty when it passes."""
     findings = []
     for source in workspace.csrc(name):
         if not source.is_file():
             findings.append(f"{source}: missing C source")
-        elif source.read_text(errors="replace").split("\n", 1)[0].strip() != LIMITED_API_LINE:
+            continue
+        lines = [line.strip() for line in source.read_text(errors="replace").split("\n", 3)[:3]]
+        if lines[0] != LIMITED_API_LINE and lines != LIMITED_API_LINES:
             findings.append(f"{source}: the first line must be `{LIMITED_API_LINE}` (else the file is not abi3)")
-    built = output_path(workspace, name, backend)
+    built = output_path(workspace, name, backend, flavor)
     if not built.is_file():
-        return findings + [f"{built}: not built (tools/pyext.py build {name} --backend {backend})"]
-    allowed = allowed_symbols(workspace, name)
+        return findings + [f"{built}: not built (tools/pyext.py build {name} --backend {backend} --abi {flavor})"]
+    allowed = allowed_symbols(workspace, name, flavor)
     for symbol in sorted(nm_names(built, "--undefined-only")):
         if symbol.startswith(("Py", "_Py")) and symbol not in allowed and not DATA_PATTERN.fullmatch(symbol):
             findings.append(f"{built.name}: imports `{symbol}`, which is not in api.txt, an abi.txt or the shim allow-list")
     defined = nm_names(built, "--defined-only")
     for module in module_names(workspace, name):
-        if f"PyInit_{module}" not in defined:
-            findings.append(f"{built.name}: does not export `PyInit_{module}`")
+        for hook in ["PyInit_"] + ["PyModExport_"] * flavor.free_threaded:
+            if f"{hook}{module}" not in defined:
+                findings.append(f"{built.name}: does not export `{hook}{module}`")
     return findings
 
 
 def abi(workspace, runner, args, name):
-    built = output_path(workspace, name, args.backend)
+    flavor = FLAVORS[args.abi or interpreter(sys.executable).flavor().name]
+    built = output_path(workspace, name, args.backend, flavor)
     if runner.dry_run:
         for flags in ("--undefined-only", "--defined-only"):
             runner.emit(f"nm -D --format=posix {flags} {shlex.quote(runner.show(built))}")
         return 0
-    findings = abi_findings(workspace, name, args.backend)
+    findings = abi_findings(workspace, name, args.backend, flavor)
     for finding in findings:
         print(f"abi: {finding}")
     if not findings:
@@ -381,22 +483,24 @@ def test_files(workspace, name):
 def test(workspace, runner, args, name):
     pyext_spec(workspace, name)
     pythons = test_pythons(args)
+    flavors = {python: flavor_for(args, interpreter(python)) for python in pythons}
     if not args.no_build:
-        build(workspace, runner, args, name)
-    failed = [python for python in pythons if test_on(workspace, runner, args, name, python) != 0]
+        for flavor in dict.fromkeys(flavors.values()):
+            build(workspace, runner, args, name, flavor)
+    failed = [python for python in pythons if test_on(workspace, runner, args, name, python, flavors[python]) != 0]
     if len(pythons) > 1 and not runner.dry_run:
         print(f"pyext test: {name}: ok on {len(pythons) - len(failed)} of {len(pythons)} interpreters"
               + (f"; failed on {', '.join(failed)}" if failed else ""))
     return 1 if failed else 0
 
 
-def test_on(workspace, runner, args, name, python):
+def test_on(workspace, runner, args, name, python, flavor):
     files = test_files(workspace, name)
-    paths = [py_root(workspace.root) / args.backend, PLUGIN]
+    paths = [output_path(workspace, name, args.backend, flavor).parent, PLUGIN]
     site = None if runner.dry_run else pytest_site(workspace, python)
     paths += [site] if site else []
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, paths)), PYEXT_NAME=name,
-               PYEXT_BACKEND=args.backend, PYEXT_WORKSPACE=str(workspace.root))
+               PYEXT_BACKEND=args.backend, PYEXT_ABI=flavor.name, PYEXT_WORKSPACE=str(workspace.root))
     env.pop("PYTTLE_CHECKED", None)
     if args.checked:
         env["PYTTLE_CHECKED"] = "1"
@@ -415,7 +519,7 @@ def test_on(workspace, runner, args, name, python):
         state = "ok" if status == 0 else "no tests" if status == 5 else describe(status)
         print(f"pyext test: {runner.show(path)}: {state}")
     if results:
-        print(f"pyext test: {name} ({args.backend}{', checked' if args.checked else ''}, {python}): "
+        print(f"pyext test: {name} ({args.backend}, {flavor}{', checked' if args.checked else ''}, {python}): "
               f"{len(results) - len(failed)} of {len(results)} files passed")
     return 1 if failed else 0
 
@@ -429,6 +533,9 @@ def main(argv=None):
     parser.add_argument("names", nargs="+", metavar="NAME", help="an extension crate of rattle.toml, or a folder of them")
     parser.add_argument("--backend", choices=["shadow", "rattle"], default=os.environ.get("PYEXT_BACKEND") or "shadow",
                         help="default: $PYEXT_BACKEND, else shadow (rustc)")
+    parser.add_argument("--abi", choices=list(FLAVORS),
+                        help="the flavor: abi3, or abi3t for CPython 3.15 and later, also free-threaded (default: by the interpreter)")
+    parser.add_argument("--headers", metavar="PYTHON", help="the interpreter whose Python.h the C files get")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--dry-run", action="store_true", help="print the commands instead of running them")
     parser.add_argument("--checked", action="store_true", help="test: run with PYTTLE_CHECKED=1")

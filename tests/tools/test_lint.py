@@ -105,6 +105,15 @@ def test_structure_rules(tmp_path):
     assert any(rule == "reserved-name" and file == "src" for file, _, rule in lint_dir(crate))  # the crate name
 
 
+def test_the_flavor_file(tmp_path):
+    choice = '#[cfg(feature = "abi3t")]\nmod abi3t;\n'
+    crate = make_crate(tmp_path, "two", {"lib.rt": ROOT_RT + "mod flavor;\n", "flavor.rs": choice, "flavor/abi3t.rt": ROOT_RT})
+    assert lint_dir(crate) == []
+    crate = make_crate(tmp_path, "worse", {"lib.rt": ROOT_RT + "mod flavor;\nmod a;\n" + choice, "flavor.rs": choice,
+                                           "flavor/abi3t.rt": "", "a/flavor.rs": choice})
+    assert lint_dir(crate) == [("src/a/flavor.rs", 1, "dialect"), ("src/flavor/abi3t.rt", 1, "dialect"), ("src/lib.rt", 4, "forbidden")]
+
+
 def test_size_rules(tmp_path):
     long_fn = "pub fn long() -> u32 {\n" + "    let x = 1;\n" * 200 + "    x\n}\n"
     filler = "".join(f"pub fn f{i}() -> u32 {{\n    {i}\n}}\n" for i in range(280))  # 840 lines
