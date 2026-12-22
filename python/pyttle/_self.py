@@ -24,5 +24,6 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
 def build_sdist(sdist_directory, config_settings=None):
     metadata = Metadata(ROOT)
-    files = {path.relative_to(ROOT).as_posix(): path for path in [ROOT / "pyproject.toml", ROOT / "README.md", *files_below(PACKAGE)]}
+    files = {path.relative_to(ROOT).as_posix(): path for path in [ROOT / "pyproject.toml", ROOT / "README.md",
+                                                               ROOT / "python/README.md", *files_below(PACKAGE)]}
     return archive.write_sdist(sdist_directory, metadata.stem, {**files, **contents(), "PKG-INFO": metadata.text()})

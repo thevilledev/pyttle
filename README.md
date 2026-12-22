@@ -9,7 +9,7 @@ and classes. Its crates are written in the part of Rattle that rustc also accept
 ordinary Rust toolchain first.
 
 > **An experiment.** Use it to learn from, not in production. It is not affiliated with PyO3 or with Anthropic, and
-> it is not published on PyPI or crates.io.
+> it is distributed under the Apache License 2.0.
 
 ## What it looks like
 
@@ -103,11 +103,11 @@ python3 tools/pyext.py test examples                        # build and test all
 
 ### A module of your own
 
-The command `pyttle` starts a project, builds it into your virtual environment, and makes wheels. Install it from this
-repository; it is not on PyPI.
+The command `pyttle` starts a project, builds it into your virtual environment, and makes wheels. Install it from a checkout with `python3 -m pip install .`
+or use the following commands with the PyPI release.
 
 ```sh
-python3 -m pip install "pyttle @ git+https://github.com/thevilledev/pyttle"     # or the path of a clone
+python3 -m pip install pytest pyttle
 pyttle new fastmath && cd fastmath
 pyttle develop                                              # build, and install into the virtual environment
 python3 -m pytest

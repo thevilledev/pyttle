@@ -26,12 +26,11 @@ a Rust toolchain, and a C compiler with binutils. Then, in a virtual environment
 
 ```sh
 python3 -m venv .venv && . .venv/bin/activate
-python3 -m pip install pytest "pyttle @ git+https://github.com/thevilledev/pyttle"
+python3 -m pip install pytest pyttle
 ```
 
-pyttle is not on PyPI. If someone puts a package of that name there, it is another one, so always give the URL. A path to
-a clone works as well: `python3 -m pip install /path/to/pyttle`. The package has pyttle's crates and tools in it, and
-needs no other package.
+Before the first PyPI release, or to use a development checkout, run
+`python3 -m pip install pytest /path/to/pyttle`. The package includes pyttle's crates and tools.
 
 ## 2. Start a project
 
@@ -108,7 +107,7 @@ in `pyproject.toml`:
 <!-- file: pyproject.toml -->
 ```toml
 [build-system]
-requires = ["pyttle @ git+https://github.com/thevilledev/pyttle"]
+requires = ["pyttle==0.1.0"]
 build-backend = "pyttle"
 
 [project]
@@ -204,7 +203,7 @@ folder. If one is not, `pyttle build` says so.
 
 ## Installing from source
 
-`pyproject.toml` makes a project installable by the usual tools. Each of them installs pyttle from the URL under
+`pyproject.toml` makes a project installable by the usual tools. Each of them installs the requirement under
 `[build-system]` into a temporary environment first, and then builds:
 
 ```sh
@@ -214,12 +213,10 @@ python3 -m build                            # sdist and wheel, with the package 
 python3 -m pip install "fastmath @ git+https://github.com/you/fastmath"
 ```
 
-Whoever installs from source needs the compilers and headers, and access to pyttle's repository. **As long as that
-repository is private, only people with access to it can build your project**, from an sdist too. They need git to be
-signed in. A wheel needs neither.
-
-`pyttle new` writes down where your own copy of pyttle came from: the URL with its exact commit, or a folder. Change a
-folder to a URL before you share the project, and move the commit when you want a newer pyttle.
+Source builds need the compilers and headers. For an index install, `pyttle new` pins the installed version
+of pyttle so anyone with access to that release can build your project. A Git install pins the commit.
+Direct archive and folder installs keep the original URL or path. To share a project, specify a published version with
+`pyttle new fastmath --pyttle 'pyttle==0.1.0'`.
 
 Nothing else is downloaded. The Rust part of the build has no crates from crates.io, and cargo runs offline.
 
@@ -324,7 +321,7 @@ your machine gets into a wheel, unless a crate of yours lies outside the project
 - The oldest glibc is that of the system you build on, and never older than 2.17. A Rattle build also needs AVX2.
 - One extension crate per project, though it can use any number of other crates.
 - Building from source needs a C compiler and Rust, or Rattle. Only a wheel does without.
-- pyttle is not on PyPI, and has no command for uploading anything there.
+- Use a separate tool such as Twine to upload distributions.
 - The table `[tool.pyttle]` and the command know nothing of proofs. [`tools/prove.py`](verified.md) runs in the clone.
 - It is an [experiment](../README.md#limits-you-should-know), in a wheel as much as elsewhere.
 
@@ -340,7 +337,7 @@ your machine gets into a wheel, unless a crate of yours lies outside the project
 | `.. would not be in the sdist` | the file is outside the project, or git ignores it |
 | `the module is not abi3, so no wheel can say so` | a C file uses functions outside the stable ABI: see [the tools](building.md#the-tools) |
 | `is not a supported wheel on this platform` (pip) | the wheel is for another Python, or for a newer glibc than this system has: see [Tags](#tags-where-a-wheel-runs) |
-| `Repository not found`, or git asks for a password | no access to pyttle's repository: see [Installing from source](#installing-from-source) |
+| `Repository not found`, or git asks for a password | check whether your build requires a private Git URL: see [Installing from source](#installing-from-source) |
 | `ModuleNotFoundError` after `pyttle develop` | `build/` was deleted: run it again |
 
 Other errors come from the compiler; [Building](building.md#when-something-goes-wrong) explains the common ones.

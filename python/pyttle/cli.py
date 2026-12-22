@@ -24,13 +24,12 @@ from .backend import BACKENDS, Options, Project, plain_errors, say
 from .framework import FLAVORS, HERE, ROOT, BuildError, files_below, pyext
 from .metadata import NAME, normalized
 
-URL = "https://github.com/thevilledev/pyttle"
 TEMPLATE = HERE / "template"  # a project named `starter`
 RUST_NAMES = {"alloc", "core", "proc_macro", "std", "test", "pyttle", "pyttle_ffi", "starter"}
 
 
 def requirement():
-    """How a new project gets the pyttle that runs now: by the URL or folder that it was installed from (PEP 610)."""
+    """Pin the installed release, preserving explicit source installs for development."""
     try:
         origin = importlib.metadata.distribution("pyttle").read_text("direct_url.json")
     except importlib.metadata.PackageNotFoundError:
@@ -38,7 +37,7 @@ def requirement():
         if (ROOT / "pyproject.toml").is_file():  # a checkout, not installed
             return f"pyttle @ {ROOT.as_uri()}"
     if origin is None:
-        return f"pyttle @ git+{URL}"
+        return f"pyttle=={__version__}"
     origin = json.loads(origin)
     vcs = origin.get("vcs_info")
     return f"pyttle @ {vcs['vcs']}+{origin['url']}@{vcs['commit_id']}" if vcs else f"pyttle @ {origin['url']}"
