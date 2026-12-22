@@ -80,10 +80,11 @@ macro_rules! __pyt_methods {
                     $crate::__pyt_enter!(__pyt_py __pyt_entry $crate::callback::fail);
                     let __pyt_specs = $crate::__pyt_specs!(stringify!($T); $($a: $t $(= $d)?),*);
                     let mut __pyt_rest = $crate::args::Rest::new();
+                    let mut __pyt_keywords = $crate::args::Keywords::new();
                     let mut __pyt_slots = [$crate::args::EMPTY $(, $crate::__pyt_null!($a))*];
                     // SAFETY: a tuple and a dict or null, as CPython passes them to tp_new; `__pyt_rest`
-                    // lives as long as the slots.
-                    if let Err(__pyt_error) = unsafe { $crate::args::bind_tuple_dict_rest(&__pyt_specs, __pyt_args, __pyt_kwargs, &mut __pyt_slots, &mut __pyt_rest) } {
+                    // and `__pyt_keywords` live as long as the slots.
+                    if let Err(__pyt_error) = unsafe { $crate::args::bind_new(&__pyt_specs, __pyt_args, __pyt_kwargs, &mut __pyt_slots, &mut __pyt_rest, &mut __pyt_keywords) } {
                         return $crate::callback::fail(__pyt_py, __pyt_error);
                     }
                     match $crate::__pyt_call!([__pyt_slots __pyt_specs] [] ($($a: $t $(= $d)?),*) $T::$name) {
@@ -375,7 +376,7 @@ macro_rules! __pyt_unary {
     };
 }
 
-/// The GIL token of a trampoline, in place of a slot method's `py: Python` parameter.
+/// The token of a trampoline, in place of a slot method's `py: Python` parameter.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __pyt_pass {

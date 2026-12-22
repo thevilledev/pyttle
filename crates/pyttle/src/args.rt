@@ -85,6 +85,26 @@ impl Rest {
     }
 }
 
+/// The keyword arguments of a call to `tp_new`, which slots point at. The dict that they come in may be one that Python
+/// code can reach. What runs while the arguments are converted, or another thread, may empty it.
+pub struct Keywords {
+    pairs: Vec<(PyObject, PyObject)>,
+}
+
+impl Keywords {
+    pub const fn new() -> Keywords {
+        Keywords { pairs: Vec::new() }
+    }
+}
+
+/// Where the keyword arguments of a call are.
+enum Named<'a> {
+    None,
+    /// A tuple of str; the values follow the positional arguments.
+    Fastcall(*mut ffi::PyObject),
+    Pairs(&'a [(PyObject, PyObject)]),
+}
+
 /// `TypeError: f() missing required argument 'x'` for the parameter at `at`.
 pub fn missing(specs: &[ArgSpec], at: usize) -> PyErr {
     let function = specs.first().map_or("function", |spec| spec.name);
@@ -104,7 +124,7 @@ pub fn get<'a, T: FromPyObject<'a>>(slots: &'a [*mut ffi::PyObject], specs: &[Ar
     // SAFETY: a filled slot holds a borrowed argument that the caller's frame keeps alive.
     match T::extract(unsafe { PyObject::borrowed(slot) }) {
         Ok(value) => Ok(Some(value)),
-        // SAFETY: arguments are only bound inside a trampoline, which holds the GIL.
+        // SAFETY: arguments are only bound inside a trampoline, which runs on an attached thread.
         Err(error) => Err(wrap(unsafe { Python::assume_gil_acquired() }, error, spec)),
     }
 }
@@ -146,7 +166,24 @@ pub unsafe fn bind_fastcall_rest(
     slots: &mut [*mut ffi::PyObject],
     rest: &mut Rest,
 ) -> PyResult<()> {
-    // SAFETY: only trampolines bind arguments, and they hold the GIL.
+    let named = if kwnames.is_null() { Named::None } else { Named::Fastcall(kwnames) };
+    // SAFETY: the caller's contract.
+    unsafe { bind(specs, args, nargs, named, slots, rest) }
+}
+
+/// # Safety
+/// `args` holds `nargs` live arguments (and the values of `Named::Fastcall`), as CPython passes them; `rest` and `named`
+/// outlive every use of `slots`.
+#[inline(always)]
+unsafe fn bind(
+    specs: &[ArgSpec],
+    args: *const *mut ffi::PyObject,
+    nargs: isize,
+    named: Named,
+    slots: &mut [*mut ffi::PyObject],
+    rest: &mut Rest,
+) -> PyResult<()> {
+    // SAFETY: only trampolines bind arguments, on an attached thread.
     let py = unsafe { Python::assume_gil_acquired() };
     let function = specs.first().map_or("function", |spec| spec.name);
     if checked::on() {
@@ -186,9 +223,15 @@ pub unsafe fn bind_fastcall_rest(
     if double_star.is_some() {
         rest.kwargs = Some(PyDict::new(py)?.into_object());
     }
-    if !kwnames.is_null() {
+    match named {
+        Named::None => {}
         // SAFETY: as CPython passes them: a tuple of str, their values after the positional arguments.
-        unsafe { bind_keywords(py, specs, slots, args, positional, kwnames, rest.kwargs.as_ref())? };
+        Named::Fastcall(kwnames) => unsafe { bind_keywords(py, specs, slots, args, positional, kwnames, rest.kwargs.as_ref())? },
+        Named::Pairs(pairs) => {
+            for (key, value) in pairs {
+                bind_keyword(py, specs, slots, key, value.as_ptr(), rest.kwargs.as_ref())?;
+            }
+        }
     }
     for (index, collected) in [(star, &rest.args), (double_star, &rest.kwargs)] {
         if let (Some(slot), Some(object)) = (index.and_then(|index| slots.get_mut(index)), collected) {
@@ -229,7 +272,6 @@ unsafe fn bind_keywords(
     kwnames: *mut ffi::PyObject,
     kwargs: Option<&PyObject>,
 ) -> PyResult<()> {
-    let function = specs.first().map_or("function", |spec| spec.name);
     // SAFETY: a tuple, as CPython passes it.
     let count = usize::try_from(unsafe { ffi::PyTuple_Size(kwnames) }).unwrap_or(0);
     for at in 0..count {
@@ -241,24 +283,39 @@ unsafe fn bind_keywords(
         // SAFETY: keyword values follow the positional ones in `args`, one per name.
         let value = unsafe { *args.add(positional + at) };
         // SAFETY: `key` is a live str held by the tuple.
-        let name = <&str as FromPyObject>::extract(unsafe { PyObject::borrowed(&key) })?;
-        let found = specs.iter().enumerate().skip(1).find(|(_, spec)| !spec.token && spec.kind == ArgKind::Single && spec.name == name);
-        let Some(slot) = found.and_then(|(index, _)| slots.get_mut(index)) else {
-            if let Some(kwargs) = kwargs {
-                // SAFETY: a dict that `Rest` owns, and two live objects (not stolen).
-                if unsafe { ffi::PyDict_SetItem(kwargs.as_ptr(), key, value) } < 0 {
-                    return Err(PyErr::fetch(py));
-                }
-                continue;
-            }
-            let message = format!("{}() got an unexpected keyword argument '{}'", function, name);
-            return Err(PyErr::new(Exc::TypeError, message));
-        };
-        if !slot.is_null() {
-            return Err(PyErr::new(Exc::TypeError, format!("{}() got multiple values for argument '{}'", function, name)));
-        }
-        *slot = value;
+        bind_keyword(py, specs, slots, unsafe { PyObject::borrowed(&key) }, value, kwargs)?;
     }
+    Ok(())
+}
+
+/// Puts one keyword argument into its slot; `value` is a live object.
+#[inline]
+fn bind_keyword(
+    py: Python,
+    specs: &[ArgSpec],
+    slots: &mut [*mut ffi::PyObject],
+    key: &PyObject,
+    value: *mut ffi::PyObject,
+    kwargs: Option<&PyObject>,
+) -> PyResult<()> {
+    let function = specs.first().map_or("function", |spec| spec.name);
+    let name = <&str as FromPyObject>::extract(key)?;
+    let found = specs.iter().enumerate().skip(1).find(|(_, spec)| !spec.token && spec.kind == ArgKind::Single && spec.name == name);
+    let Some(slot) = found.and_then(|(index, _)| slots.get_mut(index)) else {
+        if let Some(kwargs) = kwargs {
+            // SAFETY: a dict that `Rest` owns, and two live objects (not stolen).
+            if unsafe { ffi::PyDict_SetItem(kwargs.as_ptr(), key.as_ptr(), value) } < 0 {
+                return Err(PyErr::fetch(py));
+            }
+            return Ok(());
+        }
+        let message = format!("{}() got an unexpected keyword argument '{}'", function, name);
+        return Err(PyErr::new(Exc::TypeError, message));
+    };
+    if !slot.is_null() {
+        return Err(PyErr::new(Exc::TypeError, format!("{}() got multiple values for argument '{}'", function, name)));
+    }
+    *slot = value;
     Ok(())
 }
 
@@ -271,7 +328,8 @@ pub fn slot_entry(py: Python, name: &str) -> PyResult<()> {
 /// The same for `tp_new`: `args` is a tuple, `kwargs` a dict or null.
 ///
 /// # Safety
-/// `args` is a tuple and `kwargs` is a dict or null, both alive during the call.
+/// `args` is a tuple and `kwargs` is a dict or null, both alive during the call. The dict must not change while the slots
+/// are in use, since they borrow its values; `bind_new` holds them.
 pub unsafe fn bind_tuple_dict(
     specs: &[ArgSpec],
     args: *mut ffi::PyObject,
@@ -279,7 +337,7 @@ pub unsafe fn bind_tuple_dict(
     slots: &mut [*mut ffi::PyObject],
 ) -> PyResult<()> {
     if specs.iter().any(|spec| spec.kind != ArgKind::Single) {
-        return Err(PyErr::new(Exc::SystemError, "pyttle: *args/**kwargs parameters need bind_tuple_dict_rest"));
+        return Err(PyErr::new(Exc::SystemError, "pyttle: *args/**kwargs parameters need bind_new"));
     }
     let mut rest = Rest::new();
     // SAFETY: the caller's contract; no slot will point into `rest`.
@@ -297,34 +355,39 @@ pub unsafe fn bind_tuple_dict_rest(
     slots: &mut [*mut ffi::PyObject],
     rest: &mut Rest,
 ) -> PyResult<()> {
-    // SAFETY: only trampolines bind arguments, and they hold the GIL.
-    let py = unsafe { Python::assume_gil_acquired() };
+    let mut keywords = Keywords::new();
+    // SAFETY: the caller's contract: what the slots point at stays alive in the dict without `keywords`.
+    unsafe { bind_new(specs, args, kwargs, slots, rest, &mut keywords) }
+}
+
+/// The binder of `tp_new`: as `bind_tuple_dict_rest`, but the slots stay good whatever happens to the dict.
+///
+/// # Safety
+/// `args` is a tuple and `kwargs` is a dict or null, both alive during the call; `rest` and `keywords` outlive every use
+/// of `slots`.
+pub unsafe fn bind_new(
+    specs: &[ArgSpec],
+    args: *mut ffi::PyObject,
+    kwargs: *mut ffi::PyObject,
+    slots: &mut [*mut ffi::PyObject],
+    rest: &mut Rest,
+    keywords: &mut Keywords,
+) -> PyResult<()> {
     // SAFETY: a tuple.
     let count = unsafe { ffi::PyTuple_Size(args) };
     let mut items: Vec<*mut ffi::PyObject> = Vec::new();
-    // SAFETY: a dict or null; PyDict_Size of a dict cannot fail.
-    let named = if kwargs.is_null() { 0 } else { usize::try_from(unsafe { ffi::PyDict_Size(kwargs) }).unwrap_or(0) };
-    items.try_reserve(usize::try_from(count).unwrap_or(0).saturating_add(named))?;
+    items.try_reserve(usize::try_from(count).unwrap_or(0))?;
     for at in 0..count.max(0) {
         // SAFETY: an index below the size; borrowed items that the tuple keeps alive.
         items.push(unsafe { ffi::PyTuple_GetItem(args, at) });
     }
-    let mut keys: Vec<PyObject> = Vec::new();
-    keys.try_reserve(named)?;
-    if !kwargs.is_null() {
-        let (mut position, mut key, mut value): (isize, *mut ffi::PyObject, *mut ffi::PyObject) = (0, null_mut(), null_mut());
-        // SAFETY: a dict; borrowed keys and values; no Python code runs inside the loop.
-        while unsafe { ffi::PyDict_Next(kwargs, &raw mut position, &raw mut key, &raw mut value) } != 0 {
-            // SAFETY: a live key of the dict.
-            keys.push(unsafe { PyObject::from_borrowed_ptr(key) });
-            items.push(value);
-        }
-    }
-    if keys.is_empty() {
-        // SAFETY: `items` holds `count` borrowed positional arguments.
-        return unsafe { bind_fastcall_rest(specs, items.as_ptr(), count, null_mut(), slots, rest) };
-    }
-    let names = PyTuple::new(py, keys)?;
-    // SAFETY: positional arguments followed by one value per key, as fastcall lays them out.
-    unsafe { bind_fastcall_rest(specs, items.as_ptr(), count, names.as_object().as_ptr(), slots, rest) }
+    let named = if kwargs.is_null() {
+        Named::None
+    } else {
+        // SAFETY: a live dict.
+        keywords.pairs = <&PyDict as FromPyObject>::extract(unsafe { PyObject::borrowed(&kwargs) })?.items()?;
+        Named::Pairs(&keywords.pairs)
+    };
+    // SAFETY: `items` holds `count` borrowed positional arguments; the rest is the caller's contract.
+    unsafe { bind(specs, items.as_ptr(), count, named, slots, rest) }
 }
