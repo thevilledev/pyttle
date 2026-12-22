@@ -1,0 +1,56 @@
+#![dialect(Rust)]
+#![recursion_limit = "512"]
+//! starter: a function and a class.
+
+use std::alloc::Heap; // @rattle
+#[global_allocator] // @rattle
+static HEAP: Heap = Heap; // @rattle
+
+use pyttle::{Exc, PyErr, PyModule, PyResult, Python, pyclass, pyfunctions, pymodule};
+
+pyfunctions! {
+    mod functions;
+
+    /// Greets someone.
+    fn greet(name: &str, punctuation: &str = "!") -> String {
+        format!("Hello, {}{}", name, punctuation)
+    }
+}
+
+pub struct Circle {
+    radius: f64,
+}
+
+pyclass! {
+    mod circle;
+    /// A circle around the origin.
+    class Circle("starter.Circle") {
+        #[new]
+        fn new(radius: f64) -> PyResult<Circle> {
+            if radius < 0.0 {
+                return Err(PyErr::new(Exc::ValueError, "the radius must not be negative"));
+            }
+            Ok(Circle { radius })
+        }
+
+        #[getter]
+        fn area(&self) -> f64 {
+            std::f64::consts::PI * self.radius * self.radius
+        }
+
+        fn scaled(&self, factor: f64) -> PyResult<Circle> {
+            Circle::new(self.radius * factor)
+        }
+
+        fn __repr__(&self) -> String {
+            format!("Circle({:?})", self.radius)
+        }
+    }
+}
+
+fn init(_py: Python, module: &PyModule) -> PyResult<()> {
+    functions::register(module)?;
+    module.add_class::<Circle>()
+}
+
+pymodule!(PyInit_starter, "starter", "A Python extension module written in Rattle.", init);

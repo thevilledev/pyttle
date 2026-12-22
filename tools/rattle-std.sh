@@ -4,6 +4,7 @@
 #
 #   sh tools/rattle-std.sh RATTLE_CHECKOUT OUT_DIR    collect the library of a Rattle checkout in OUT_DIR
 #   sh tools/rattle-std.sh --check DIR                 check that DIR holds every file (exit 1 if not)
+#   sh tools/rattle-std.sh --licenses RATTLE_CHECKOUT DIR    only copy the library's license texts to DIR/licenses
 #
 # RATTLE_CHECKOUT is a clone of https://github.com/anthropics/rattle (its top folder, or the `rattle` folder in
 # it) in which the compiler has been bootstrapped, so that build/rattle exists (upstream README, "Building from
@@ -19,13 +20,16 @@
 # which leaves bazel-bin/library/C/C.{rti,rtc,rtb,rtg,rts} (the .rts is a link, so it is copied with -L). That needs
 # Bazelisk installed as `bazel` (or BAZEL=command) and what the upstream README lists for Bazel builds. The Bazel
 # way has only been tested with a stand-in for `bazel`; the first way made the library this repository is tested with.
+#
+# The license texts and notices of the library go to OUT_DIR/licenses: a module contains the library, so a wheel of it has
+# to have them (docs/packaging.md).
 set -eu
 
 LIBS="core os access heap global alloc std"
 EXTS="rti rtc rtb rtg rts"
 
 usage() {
-    sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
 }
 
@@ -47,6 +51,33 @@ check() {
     echo "rattle-std: $dir has all 35 files of the seven library crates"
 }
 
+# module_of CHECKOUT: the folder with MODULE.bazel in it
+module_of() {
+    if [ -f "$1/MODULE.bazel" ]; then
+        (cd "$1" && pwd)
+    elif [ -f "$1/rattle/MODULE.bazel" ]; then
+        (cd "$1/rattle" && pwd)
+    else
+        echo "rattle-std: $1 is not a Rattle checkout (no MODULE.bazel in it or in its rattle/ folder)" >&2
+        exit 1
+    fi
+}
+
+# licenses MODULE DIR: the texts keep the places that they have in the repository, since its notices name those
+licenses() {
+    if [ ! -f "$1/../NOTICE" ] || [ ! -f "$1/NOTICE" ]; then
+        echo "rattle-std: there are no notices in $1, so $2 gets no license texts" >&2
+        return 0
+    fi
+    rm -rf "$2/licenses"
+    mkdir -p "$2/licenses"
+    texts=$(cd "$2/licenses" && pwd)
+    (cd "$1/.." && r=$(basename "$1") && find LICENSE NOTICE "$r/LICENSE" "$r/NOTICE" "$r/library" -type f \
+        \( -name 'LICENSE*' -o -name 'UNLICENSE*' -o -name 'COPYING*' -o -name 'COPYRIGHT*' -o -name 'NOTICE*' \) \
+        -exec cp --parents -t "$texts" {} +)
+    echo "rattle-std: $texts has $(find "$texts" -type f | wc -l) license texts and notices" >&2
+}
+
 [ $# -ge 1 ] || usage
 case "$1" in
     -h|--help) usage ;;
@@ -54,20 +85,17 @@ case "$1" in
         [ $# -eq 2 ] || usage
         check "$2"
         exit $? ;;
+    --licenses)
+        [ $# -eq 3 ] || usage
+        module=$(module_of "$2")
+        licenses "$module" "$3"
+        exit $? ;;
 esac
 [ $# -eq 2 ] || usage
 
 checkout=$1
 out=$2
-if [ -f "$checkout/MODULE.bazel" ]; then
-    module=$checkout
-elif [ -f "$checkout/rattle/MODULE.bazel" ]; then
-    module=$checkout/rattle
-else
-    echo "rattle-std: $checkout is not a Rattle checkout (no MODULE.bazel in it or in its rattle/ folder)" >&2
-    exit 1
-fi
-module=$(cd "$module" && pwd)
+module=$(module_of "$checkout")
 if [ ! -x "$module/build/rattle" ]; then
     echo "rattle-std: no compiler at $module/build/rattle: bootstrap it first (upstream README, \"Building from source\")" >&2
     exit 1
@@ -114,5 +142,6 @@ else
         done
     done
 fi
+licenses "$module" "$out"
 check "$out"
 echo "export RATTLE=$module/build/rattle RATTLE_STD=$(cd "$out" && pwd)"

@@ -1,0 +1,13 @@
+[build-system]
+requires = ["pyttle @ URL"]
+build-backend = "pyttle"
+
+[project]
+name = "starter"
+version = "0.1.0"
+description = "A Python extension module written in Rattle"
+requires-python = ">=3.11"
+
+[tool.pyttle]
+crate = "starter"
+backend = "rustc"

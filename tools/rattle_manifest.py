@@ -16,7 +16,8 @@
     [package]
     license = "Apache-2.0"         # copied into the generated Cargo manifests
 
-Paths are relative to the manifest that names them.
+Paths are relative to the manifest that names them. The crates `pyttle` and `pyttle_ffi` need no include: if no manifest has
+them, they are those that lie beside these tools.
 """
 
 import tomllib
@@ -24,6 +25,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 MANIFEST = "rattle.toml"
+FRAMEWORK = ("pyttle", "pyttle_ffi")
 
 
 class ManifestError(Exception):
@@ -48,6 +50,8 @@ def load(root):
     pending = [dep for spec in own.values() for dep in spec.get("deps", [])]
     while pending:
         name = pending.pop()
+        if name in FRAMEWORK and name not in crates and name not in included:
+            included.update({crate: spec for crate, spec in _included(REPO / MANIFEST, ()).items() if crate in FRAMEWORK})
         if name not in crates and name in included:
             crates[name] = included[name]
             pending += included[name].get("deps", [])
@@ -72,14 +76,20 @@ def _read(path, parents):
             spec.setdefault("license", package_license)
     included = {}
     for item in data.get("include", []):
-        folder = (path.parent / item).parent
-        theirs, below = _read(path.parent / item, (*parents, path))
-        for name, spec in {**below, **theirs}.items():
-            spec = dict(spec, path=str((folder / spec["path"]).resolve()))
-            if "csrc" in spec:
-                spec["csrc"] = [str((folder / source).resolve()) for source in spec["csrc"]]
-            included[name] = spec
+        included.update(_included(path.parent / item, (*parents, path)))
     return own, included
+
+
+def _included(path, parents):
+    """The crates of an included manifest and of those that it includes, with absolute paths."""
+    folder, found = path.parent, {}
+    theirs, below = _read(path, parents)
+    for name, spec in {**below, **theirs}.items():
+        spec = dict(spec, path=str((folder / spec["path"]).resolve()))
+        if "csrc" in spec:
+            spec["csrc"] = [str((folder / source).resolve()) for source in spec["csrc"]]
+        found[name] = spec
+    return found
 
 
 def closure(crates, name):

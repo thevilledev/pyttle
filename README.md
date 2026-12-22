@@ -101,7 +101,21 @@ PYTHONPATH=build/py/shadow python3 examples/hello/demo.py
 python3 tools/pyext.py test examples                        # build and test all six examples
 ```
 
-Then follow the [tutorial](docs/getting-started.md), which starts a module of your own in an empty folder.
+### A module of your own
+
+The command `pyttle` starts a project, builds it into your virtual environment, and makes wheels. Install it from this
+repository; it is not on PyPI.
+
+```sh
+python3 -m pip install "pyttle @ git+https://github.com/thevilledev/pyttle"     # or the path of a clone
+pyttle new fastmath && cd fastmath
+pyttle develop                                              # build, and install into the virtual environment
+python3 -m pytest
+pyttle build                                                # dist/fastmath-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl
+```
+
+[Packaging](docs/packaging.md) goes through these steps. The [tutorial](docs/getting-started.md) writes a module by hand, in
+an empty folder, and explains its code.
 
 ### With the Rattle compiler
 
@@ -128,6 +142,7 @@ Both backends compile the same sources and must pass the same tests.
 - One binary for Python 3.11 to 3.15 (limited API, `abi3`).
 - Free-threaded Python 3.15 (`python3.15t`), as a second binary from the same sources (`abi3t`). The compiler refuses classes
   that are not made for threads.
+- [Packaging](docs/packaging.md): `pip install .`, `pip install -e .`, and wheels that need no compiler to install.
 - Build and test tools that need only Python's standard library, and pytest for the tests.
 
 ## Compared with PyO3
@@ -139,7 +154,7 @@ Both backends compile the same sources and must pass the same tests.
 | `Bound<'py, T>`, `Py<T>`, `Python<'py>` | `&PyObject`, `PyObject`, `Python` without a lifetime |
 | `#[pyclass(frozen)]` or not | frozen by default, flag `mutable` |
 | `rust-numpy` | the buffer protocol: `PyBuffer`, `NativeArray` |
-| maturin | `tools/pyext.py` (no wheels) |
+| maturin | the command and build backend `pyttle` ([Packaging](docs/packaging.md)); no uploads, no other platforms |
 
 Missing: panics as exceptions, `__traverse__`, inheritance between native classes, attaching native threads to
 Python, async, free-threaded builds before 3.15, PyPy, and any platform but x86-64 Linux. The [full comparison](docs/pyo3.md)
@@ -162,6 +177,7 @@ has the details.
 ## Documentation
 
 - [Getting started](docs/getting-started.md): from an empty folder to an imported module
+- [Packaging](docs/packaging.md): from an empty folder to a wheel that someone else can install
 - [Guide](docs/guide/README.md): functions, classes, errors, conversions, NumPy, threads, memory
 - [Examples](examples/README.md): six small modules
 - [Verified cores](docs/verified.md): having the pure part of a module proved correct (optional)
@@ -177,10 +193,12 @@ has the details.
 | `crates/pyttle_ffi` | the raw layer: imported C-API functions, constants, struct layouts |
 | `crates/pydemo` | the test extension; every feature has a function or class here |
 | `examples` | the example modules |
-| `tests` | `py/pydemo` (the suite of the test extension), `tools`, `docs` |
+| `python/pyttle` | the Python package: the command `pyttle` and the build backend |
+| `tests` | `py/pydemo` (the suite of the test extension), `tools`, `docs`, `packaging` |
 | `tools` | build, test and check tools |
 | `docs` | the documentation |
 | `rattle.toml` | the manifest: which crates there are |
+| `pyproject.toml` | makes this repository installable as the package `pyttle` |
 
 `sh tools/check.sh` runs every check and test of the repository.
 

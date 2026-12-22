@@ -135,6 +135,9 @@ Further keys of a crate:
 | `proved` | `true` for a `lib` that `tools/prove.py` proves ([Proofs](#proofs)); no build looks at it |
 | `license` | copied into the generated `Cargo.toml` (or once for all crates, in a table `[package]`) |
 
+The crate `pyttle` needs no `include`: if no manifest has it, the tools take the one of the repository or package that they
+lie in themselves.
+
 A crate can also be split: put pure Rattle code in a `lib` crate, name it in `deps`, and test it with `#[test]`
 functions, without Python (see `tools/rattle-build --test` below).
 
@@ -149,11 +152,12 @@ functions, without Python (see `tools/rattle-build --test` below).
 | `tools/shadow.py check\|test [CRATE]` | runs that cargo command on the mirrored crates |
 | `tools/rattle-build CRATE` | the Rattle build, step by step; `--dry-run` prints it as a shell script |
 | `tools/rattle-build --test CRATE` | runs the `#[test]` functions of a crate without foreign imports on the Rattle build |
-| `tools/rattle-std.sh CHECKOUT DIR` | makes the folder for `RATTLE_STD` |
+| `tools/rattle-std.sh CHECKOUT DIR` | makes the folder for `RATTLE_STD`, with the license texts for wheels in it; `--licenses CHECKOUT DIR` adds only those |
 | `tools/lint_rt.py crates examples` | checks the language subset that both compilers accept, `SAFETY:` comments, and explicit panics; `--rules` lists the rules |
 | `tools/pyapi_gen.py check\|rt` | checks the list of imported C functions against Python's headers, or regenerates `crates/pyttle_ffi/src/api.rt` from it (and the same for `abi3t`) |
 | `tools/check.sh` | runs all checks and tests |
 | `tools/prove.py [CRATE..]` | proves the crates with `proved = true` ([Proofs](#proofs)) |
+| `pyttle new\|develop\|build` | starts projects, installs them for development, makes wheels ([Packaging](packaging.md)); a package that is installed with pip |
 
 Run them with `python3` (the two `.sh` files with `sh`). `NAME` is a crate, or a folder with crates:
 `tools/pyext.py test examples`. Useful options of `tools/pyext.py`: `--backend`, `--abi`, `--release`, `--checked`
@@ -206,6 +210,13 @@ gets the flavor it needs. `--abi abi3t` tests that flavor on a regular Python 3.
 `tests/py/pydemo/test_free_threading.py` lets many threads loose on the same objects, for a second per test where there is no
 GIL. `PYTTLE_RACE_SECONDS=30` makes it more thorough. The tests of these pages use `python3.15t`, if it is on `PATH`, to show
 that the code works there too; `PYTHON_ABI3T` names another one, such as one that has NumPy.
+
+`tests/packaging` builds wheels of a new project and two examples, installs them into clean environments on every Python there
+is, and checks where pip refuses them. It takes a few minutes, so it runs in `tools/check.sh` and not with plain `pytest`:
+
+```sh
+PACKAGING_BACKENDS="shadow rattle" python3 -m pytest tests/packaging
+```
 
 `test_binding.py` also compares the argument binder with Python's own on random calls, if `hypothesis` is installed.
 
@@ -296,9 +307,11 @@ break the code.
 
 ## Shipping a module
 
-The `.abi3.so` is self-contained: copy it to where Python finds it (a folder on `sys.path`, a package), and the `.abi3t.so`
-beside it if you build one. There is no support for building wheels. The file contains the standard library of its compiler; [NOTICE](../NOTICE) lists whose
-notices apply when you distribute it.
+Make a wheel: [Packaging](packaging.md) says how, with the command `pyttle`. It uses the tools of this page.
+
+The `.abi3.so` is also self-contained: copy it to where Python finds it (a folder on `sys.path`, a package), and the `.abi3t.so`
+beside it if you build one. The file contains the standard library of its compiler; [NOTICE](../NOTICE) lists whose
+notices apply when you distribute it. A wheel has them in it.
 
 ## When something goes wrong
 

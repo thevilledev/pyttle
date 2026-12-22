@@ -303,8 +303,15 @@ PYTHONPATH=build/py/rattle python3 -c 'import greeter; print(greeter.greet("Ratt
 
 The module is now `build/py/rattle/greeter.abi3.so`.
 
+## 8. Give it to others
+
+So far the module works in this folder, for you. To install it like any other package, or to give it to someone without a
+compiler, it needs a `pyproject.toml`, and the command `pyttle` makes a wheel of it: [Packaging](packaging.md). `pyttle new`
+starts a project that has all of this from the beginning.
+
 ## Where to go next
 
+- [Packaging](packaging.md): `pip install`, wheels, and what is in them.
 - The [examples](../examples/README.md): six small modules to read and run.
 - The [guide](guide/README.md), one page per topic.
 - [Building](building.md): release builds, the manifest, all tools and environment variables.
