@@ -213,9 +213,9 @@ python3 -m build                            # sdist and wheel, with the package 
 python3 -m pip install "fastmath @ git+https://github.com/you/fastmath"
 ```
 
-Source builds need the compilers and headers. For an index or wheel install, `pyttle new` pins the installed version
-of pyttle so anyone with access to that release can build your project. A Git install pins the commit and a checkout
-uses its local path. For a shareable project from a checkout, specify a published version with
+Source builds need the compilers and headers. For an index install, `pyttle new` pins the installed version
+of pyttle so anyone with access to that release can build your project. A Git install pins the commit.
+Direct archive and folder installs keep the original URL or path. To share a project, specify a published version with
 `pyttle new fastmath --pyttle 'pyttle==0.1.0'`.
 
 Nothing else is downloaded. The Rust part of the build has no crates from crates.io, and cargo runs offline.

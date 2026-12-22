@@ -36,9 +36,9 @@ def requirement():
         origin = None
         if (ROOT / "pyproject.toml").is_file():  # a checkout, not installed
             return f"pyttle @ {ROOT.as_uri()}"
-    origin = json.loads(origin) if origin else {}
-    if not origin or "archive_info" in origin:
+    if origin is None:
         return f"pyttle=={__version__}"
+    origin = json.loads(origin)
     vcs = origin.get("vcs_info")
     return f"pyttle @ {vcs['vcs']}+{origin['url']}@{vcs['commit_id']}" if vcs else f"pyttle @ {origin['url']}"
 

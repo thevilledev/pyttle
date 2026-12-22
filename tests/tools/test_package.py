@@ -302,7 +302,8 @@ def test_new(tmp_path, monkeypatch, capsys):
     (None, None),
     ({"url": "https://example.org/x.git", "vcs_info": {"vcs": "git", "commit_id": "abc", "requested_revision": "main"}}, "git+https://example.org/x.git@abc"),
     ({"url": "file:///some%20folder/pyttle", "dir_info": {}}, "file:///some%20folder/pyttle"),
-    ({"url": "file:///tmp/pyttle-0.1.0-py3-none-any.whl", "archive_info": {}}, None),
+    ({"url": "file:///tmp/pyttle-0.1.0-py3-none-any.whl", "archive_info": {}}, "file:///tmp/pyttle-0.1.0-py3-none-any.whl"),
+    ({"url": "https://example.org/pyttle-0.1.0.tar.gz", "archive_info": {}}, "https://example.org/pyttle-0.1.0.tar.gz"),
 ])
 def test_a_new_project_gets_pyttle_from_where_this_one_came(monkeypatch, origin, expected):
     class Installed:
