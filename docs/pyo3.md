@@ -25,7 +25,9 @@ know PyO3.
 | `abi3-py311` feature | the default: the limited API of 3.11. `--abi abi3t` for free-threaded builds from 3.15 on; nothing for one version only |
 | `#[pymodule(gil_used = false)]` | `pymodule!(.., gil_used = false)`. That is the default too, but a crate with `unsafe` code or C files has to say it |
 | Classes are `Send + Sync`, or `#[pyclass(unsendable)]` | `Send + Sync` for `abi3t`, any type for `abi3`; no `unsendable` |
-| maturin, setuptools-rust | `tools/pyext.py` makes the `.abi3.so`; there is no wheel or `pyproject.toml` support |
+| `maturin new`, `develop`, `build` | `pyttle new`, `develop`, `build` ([Packaging](packaging.md)) |
+| `build-backend = "maturin"`, `[tool.maturin]` | `build-backend = "pyttle"`, `[tool.pyttle]`: `crate`, `backend`, `package`. Metadata comes from `[project]` only, never from the crate |
+| `maturin publish`, `auditwheel` repair, `generate-ci`, SBOMs, cross-compiling | nothing of the kind; the manylinux tag is derived, but no libraries are bundled |
 
 ## What is missing or different
 

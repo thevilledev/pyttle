@@ -6,9 +6,9 @@ Markers (HTML comments, invisible on the page) say what a fenced block is:
   The six lines that every root starts with (HEADER) are added unless the page shows them.
 - `<!-- session: NAME -->`: a Python session, run as a doctest against that extension. The sessions of one page
   share their names, top to bottom. With `abi3` or `abi3t` after the name it holds in that flavor only.
-- in docs/getting-started.md, which is followed step by step in an empty folder beside the repository:
+- in docs/getting-started.md and docs/packaging.md, which are followed step by step from an empty folder:
   `<!-- file: PATH -->` writes a file, `<!-- run -->` runs shell commands, `<!-- run: rattle -->` runs them if there is
-  a Rattle compiler ($RATTLE and $RATTLE_STD).
+  a Rattle compiler ($RATTLE and $RATTLE_STD). A `cd` holds for the steps after it.
 
 The Python that runs the tests shows its own flavor. For abi3t, that is else $PYTHON_ABI3T, or python3.15t if it is on
 PATH; without NumPy, it cannot run the page about arrays.
@@ -25,7 +25,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGES = sorted([ROOT / "README.md", *(ROOT / "docs" / "guide").glob("*.md")])
-TUTORIAL = ROOT / "docs" / "getting-started.md"
+TUTORIAL, PACKAGING = ROOT / "docs" / "getting-started.md", ROOT / "docs" / "packaging.md"
 sys.path.insert(0, str(ROOT / "tools"))
 from flavors import FLAVORS, Interpreter  # noqa: E402
 WORK = ROOT / "build" / "tmp" / "docs"
@@ -108,7 +108,7 @@ def workspace():
 
 
 def test_no_marker_is_overlooked():
-    for page in [*PAGES, TUTORIAL]:
+    for page in [*PAGES, TUTORIAL, PACKAGING]:
         marked = re.findall(r"<!-- (?:module|session|file|run)\b", page.read_text())
         assert len(marked) == len(blocks(page)), f"{page}: a marker is not followed by a fenced block at the start of a line"
 
@@ -135,8 +135,27 @@ def test_the_pages_code(workspace, name, backend, flavor):
     run_session(f"{page.name}:{name}", sessions[flavor], folder, workspace / f"{name}-{backend}-{flavor}.txt", python)
 
 
+def follow(page, folder, env, python, modules):
+    """Does what the page says, from `folder` on, and returns how many steps it had. `modules` is where its sessions find the
+    extension, or None if it is installed."""
+    script, here, ran = folder.parent / "session.txt", folder.parent / "here", 0
+    for kind, name, _, text in blocks(page):
+        if kind == "file":
+            write_if_changed(folder / name, text)
+        elif kind == "run" and (name != "rattle" or have_compiler()):
+            result = subprocess.run(["sh", "-eu", "-c", text + '\npwd >"$0"', here], cwd=folder, env=env, capture_output=True,
+                                    text=True, timeout=1800)
+            assert result.returncode == 0, text + result.stdout[-3000:] + result.stderr[-3000:]
+            folder = Path(here.read_text().rstrip("\n"))
+            ran += 1
+        elif kind == "session":
+            run_session(f"{page.name}:{name}", text, modules or "", script, python)
+            ran += 1
+    return ran
+
+
 def test_the_tutorial_step_by_step():
-    """Follows docs/getting-started.md from an empty folder: `my-project`, beside a link `pyttle` to this repository."""
+    """docs/getting-started.md, from the empty folder `my-project`, beside a link `pyttle` to this repository."""
     work = ROOT / "build" / "tmp" / "tutorial"
     project = work / "my-project"
     for child in project.iterdir() if project.is_dir() else []:
@@ -150,16 +169,23 @@ def test_the_tutorial_step_by_step():
     write_if_changed(work / "bin" / "python3", f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
     (work / "bin" / "python3").chmod(0o755)
     env = environment(PATH=f"{work / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    ran = 0
-    for kind, name, _, text in blocks(TUTORIAL):
-        if kind == "file":
-            write_if_changed(project / name, text)
-        elif kind == "run" and (name != "rattle" or have_compiler()):
-            result = subprocess.run(["sh", "-eu", "-c", text], cwd=project, env=env, capture_output=True, text=True, timeout=1800)
-            assert result.returncode == 0, text + result.stdout[-3000:] + result.stderr[-3000:]
-            ran += 1
-        elif kind == "session":
-            folder = Interpreter.of(sys.executable).flavor().beside(project / "build" / "py" / "shadow")
-            run_session(f"getting-started.md:{name}", text, folder, work / "session.txt")
-            ran += 1
-    assert ran >= 5
+    built = Interpreter.of(sys.executable).flavor().beside(project / "build" / "py" / "shadow")
+    assert follow(TUTORIAL, project, env, sys.executable, built) >= 5
+
+
+def test_the_packaging_page_step_by_step():
+    """docs/packaging.md, in a virtual environment that has pyttle from this repository, and the pytest that runs this test."""
+    work = ROOT / "build" / "tmp" / "packaging-page"
+    shutil.rmtree(work, ignore_errors=True)
+    (work / "start").mkdir(parents=True)
+    subprocess.run([sys.executable, "-m", "venv", work / "venv"], check=True)
+    python = work / "venv" / "bin" / "python3"
+    env = environment(PATH=f"{python.parent}{os.pathsep}{os.environ['PATH']}", VIRTUAL_ENV=str(work / "venv"), PIP_NO_INDEX="1")
+    subprocess.run([python, "-m", "pip", "install", "-q", ROOT], check=True, env=env)
+    site = Path(pytest.__file__).parents[1]
+    packages = next((work / "venv" / "lib").glob("python*")) / "site-packages"
+    for pattern in ("pytest", "_pytest", "pluggy*", "iniconfig", "packaging", "pygments", "py.py"):
+        for path in site.glob(pattern):
+            (packages / path.name).symlink_to(path)
+    assert follow(PACKAGING, work / "start", env, python, None) == 6
+    assert len(list((work / "start" / "fastmath" / "dist").iterdir())) == 4  # a wheel and an sdist of each version
