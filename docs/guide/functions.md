@@ -37,8 +37,8 @@ pyfunctions! {
 - The functions themselves are written out unchanged. They stay ordinary Rattle functions that the rest of the
   crate can call.
 - Doc comments become `__doc__`.
-- A parameter of type `Python` is the *GIL token*, proof that this thread holds the interpreter lock. It takes
-  no Python argument and may stand anywhere in the list.
+- A parameter of type `Python` is the *token*, proof that this thread may use Python objects: it holds the interpreter
+  lock (the GIL), where there is one. It takes no Python argument and may stand anywhere in the list.
 
 <!-- session: functions -->
 ```pycon

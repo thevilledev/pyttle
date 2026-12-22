@@ -6,16 +6,21 @@ one module, `memory` (see the [note on the first guide page](functions.md)).
 ## Ownership
 
 An instance of a native class is a Python object with a pointer to your Rattle value, which is boxed. The value is
-dropped when the object's reference count reaches zero, so `Drop` runs at a predictable time, with the GIL held.
+dropped when the object's reference count reaches zero, so `Drop` runs at a predictable time, on the thread that let go of
+the last reference.
 
 A `PyObject` in Rattle code owns one reference and gives it back when dropped. Hold it only where the GIL is
 held; the compiler sees to that, since `PyObject` is not `Send`.
 
+A `PyShared` is the reference for a value that other threads can reach, such as that of a class. It is `Send` and `Sync`,
+and gives out its object for a token: `shared.get(py)`. It may be dropped anywhere, also without the GIL; the object is then
+released a little later. In a class, `PyObject` works too, but only in modules for Python with a GIL.
+
 <!-- module: memory -->
 ```rust
-use pyttle::{ObjCell, PyModule, PyObject, PyResult, Python, pyclass, pyfunctions, pymodule};
-use std::cell::RefCell;
+use pyttle::{ObjCell, PyModule, PyObject, PyResult, PyShared, Python, pyclass, pyfunctions, pymodule};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 static OPEN: AtomicI64 = AtomicI64::new(0);
 
@@ -81,14 +86,14 @@ through an attribute is collected:
 
 Without `dict`, instances are not tracked.
 
-**A `PyObject` inside your Rattle value is not visited**, with or without `dict`. If it leads back to the
+**A `PyObject` or `PyShared` inside your Rattle value is not visited**, with or without `dict`. If it leads back to the
 instance, the cycle is never freed: there is no counterpart of `__traverse__` and `__clear__`. So keep Rattle data
 in your values. Where one must hold a Python object, such as a callback, offer a way to let go of it:
 
 <!-- module: memory -->
 ```rust
 pub struct Button {
-    callback: RefCell<Option<PyObject>>,
+    callback: Mutex<Option<PyShared>>,
 }
 
 pyclass! {
@@ -96,19 +101,19 @@ pyclass! {
     /// Calls a function when pressed. A callback that refers to the button keeps both alive until `close`.
     class Button("memory.Button") {
         #[new]
-        fn new(callback: PyObject) -> PyResult<Button> {
-            Ok(Button { callback: RefCell::new(Some(callback)) })
+        fn new(callback: PyShared) -> PyResult<Button> {
+            Ok(Button { callback: Mutex::new(Some(callback)) })
         }
 
         fn press(&self, py: Python) -> PyResult<PyObject> {
-            // Clone, so that the RefCell is not borrowed while Python code runs: the callback may call `close`.
-            let callback = self.callback.borrow().clone();
+            // Another reference, so that the lock is not held while Python code runs: the callback may call `close`.
+            let callback = self.callback.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|it| it.get(py).clone());
             callback.map_or(Ok(py.none()), |callback| callback.call0())
         }
 
         fn close(&self) {
-            let callback = self.callback.borrow_mut().take();
-            drop(callback); // may run Python code, so again not while the RefCell is borrowed
+            let callback = self.callback.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(callback); // may run Python code, so again not while the lock is held
         }
     }
 }
@@ -123,7 +128,8 @@ pyclass! {
 
 ## Objects kept for the life of the process
 
-A static `ObjCell` holds one Python object, made when it is first needed. Class objects and exception classes are
+A static `ObjCell` holds one Python object, made when it is first needed. If several threads need it first at the same
+moment, each may make one, and all get the one that was stored first. Class objects and exception classes are
 kept the same way, and are never freed; nor are the docstrings and method tables that CPython points into.
 
 <!-- module: memory -->
@@ -167,8 +173,9 @@ pymodule!(PyInit_memory, "memory", "The code of the memory page.", memory_init);
 With `PYTTLE_CHECKED=1` in the environment when the module is imported, pyttle checks at run time that
 
 - a call returns a result or sets an exception, never both or neither;
-- the GIL is held where it is needed;
-- reference counts are plausible before they are decremented.
+- the GIL is held where it is needed (on free-threaded Python: the thread is attached);
+- reference counts are plausible before they are decremented (not on free-threaded Python, where several threads change
+  them at once).
 
 This finds mistakes in code that uses `unsafe` or the C API. `python3 tools/pyext.py test CRATE --checked` runs a
 suite this way.

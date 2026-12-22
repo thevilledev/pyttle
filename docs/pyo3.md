@@ -16,13 +16,15 @@ know PyO3.
 | `#[pyo3(get, set)]` on fields | write the getter and setter |
 | `#[pyclass(frozen, subclass, weakref, dict)]` | flags `subclass`, `weakref`, `dict`; classes are frozen unless they have `mutable` |
 | `PyRef<T>`, `PyRefMut<T>` | the same, for mutable classes; `&T` for frozen ones |
-| `Python<'py>`, `Bound<'py, T>`, `Py<T>` | `Python` (zero-size, no lifetime), `&PyObject` (borrowed), `PyObject` (owned) |
+| `Python<'py>`, `Bound<'py, T>`, `Py<T>` | `Python` (zero-size, no lifetime), `&PyObject` (borrowed), `PyObject` (owned), `PyShared` (owned, `Send` and `Sync`, for the values of classes) |
 | `py.detach` / `py.allow_threads` | `py.allow_threads` |
 | `PyErr`, `PyResult`, `create_exception!` | `PyErr`, `PyResult`, a static `ExcCell` |
 | `FromPyObject`, `IntoPyObject` | the same names, simpler signatures; no derive |
 | `GILOnceCell`, `PyOnceLock` | `ObjCell` |
 | `PyBuffer<T>`; `numpy` (`rust-numpy`) | `PyBuffer<T>`, `PyBufferMut<T>`, `RawBuffer`, `NativeArray`, all over the buffer protocol |
-| `abi3-py311` feature | always: the limited API of 3.11 |
+| `abi3-py311` feature | the default: the limited API of 3.11. `--abi abi3t` for free-threaded builds from 3.15 on; nothing for one version only |
+| `#[pymodule(gil_used = false)]` | `pymodule!(.., gil_used = false)`. That is the default too, but a crate with `unsafe` code or C files has to say it |
+| Classes are `Send + Sync`, or `#[pyclass(unsendable)]` | `Send + Sync` for `abi3t`, any type for `abi3`; no `unsendable` |
 | maturin, setuptools-rust | `tools/pyext.py` makes the `.abi3.so`; there is no wheel or `pyproject.toml` support |
 
 ## What is missing or different
@@ -35,9 +37,10 @@ know PyO3.
 | Native class inheritance (`extends = ..`) | Not supported. Python subclasses of native classes work. |
 | Slots | `__repr__`, `__str__`, `__hash__` and `__richcmp__` are native slots. The other special methods go through CPython's slot wrappers, one lookup more per call. |
 | Enums as classes, `#[pyo3(get, set)]`, derives | Not supported. |
-| `Python::attach` / `with_gil` from any thread | Threads that Rattle starts never touch Python. The GIL can be released and taken back by the thread that holds it. |
+| `Python::attach` / `with_gil` from any thread | Threads that Rattle starts never touch Python. A thread that Python called can detach and attach again. |
 | async, coroutines | Not supported. |
-| The CPython API | 134 functions of the limited API, listed in `crates/pyttle/api/api.txt`. No data symbols and no variadic functions; a C shim of 17 functions does what needs them. |
-| Interpreters | CPython 3.11 to 3.15 with the GIL (the Rattle build: not 3.14.0). No free-threaded build, no `abi3t`, no sub-interpreters (single-phase init), no PyPy. |
+| The CPython API | 134 functions of the limited API, listed in `crates/pyttle/api/api.txt`, and 6 more for `abi3t`. No data symbols and no variadic functions; a C shim of 18 functions does what needs them. |
+| Interpreters | CPython 3.11 to 3.15 with the GIL (the Rattle build: not 3.14.0), and 3.15 free-threaded. Not 3.13t and 3.14t, which PyO3 supports; no sub-interpreters, no PyPy. |
+| Free-threaded Python | No critical sections for authors, and `ObjCell` may run its function more than once when threads race. Object arrays (`dtype=object`) are refused. |
 | Platforms | Linux on x86-64. |
-| Safety | PyO3 ties references to the GIL with lifetimes. Here the token has no lifetime; `PyObject` and `Python` are not `Send`, which keeps them out of `allow_threads`. |
+| Safety | PyO3 ties references to the GIL with lifetimes. Here the token has no lifetime; `PyObject` and `Python` are not `Send`, which keeps them out of `allow_threads`. Both leave it to you that nobody writes to an array while you read it. |

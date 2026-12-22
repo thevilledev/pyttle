@@ -1,8 +1,9 @@
 # The GIL and threads
 
 A Python function holds the interpreter lock (the GIL) while it runs, so other Python threads wait. This page
-shows how to let them run, how to stay interruptible, and what limits nested calls have. The Rattle blocks are one
-module, `threads` (see the [note on the first guide page](functions.md)).
+shows how to let them run, how to stay interruptible, what limits nested calls have, and what changes on
+[free-threaded Python](#free-threaded-python), which has no such lock. The Rattle blocks are one module, `threads` (see the
+[note on the first guide page](functions.md)).
 
 ## Releasing the GIL
 
@@ -48,7 +49,7 @@ fn on_threads(parts: [Vec<f64>; 2]) -> Option<f64> {
 - **Threads you start must not touch Python.** They compute on plain Rattle data; the thread that Python called
   waits for them, best without the GIL. There is no `with_gil` for a thread that Python did not call.
 - Another Python thread may write to an array while you read it without the GIL, exactly as with NumPy. That is
-  for the caller to avoid.
+  for the caller to avoid; [Buffers](buffers.md#arrays-that-change) says what can happen, and how to take a copy.
 
 <!-- session: threads -->
 ```pycon
@@ -98,12 +99,6 @@ pyfunctions! {
     }
 }
 
-fn threads_init(_py: Python, module: &PyModule) -> PyResult<()> {
-    gil_fns::register(module)?;
-    signal_fns::register(module)
-}
-
-pymodule!(PyInit_threads, "threads", "The code of the threads page.", threads_init);
 ```
 
 ## Nested calls and the stack
@@ -134,7 +129,140 @@ The guard matters on Python 3.11 with a high `sys.setrecursionlimit`; without it
 stack at 7,000 to 11,000 levels. Python 3.12 and 3.13 stop at about 5,000 levels on their own, 3.14 and later shortly
 before the stack is full. It does not protect against recursion inside your own native code.
 
+## Free-threaded Python
+
+The free-threaded build of CPython, `python3.15t`, has no GIL: Python threads run at the same time, also inside your
+functions and on one object. pyttle supports it from 3.15 on, with a build of its own:
+
+```sh
+python3.15t tools/pyext.py build threads            # -> build/py/shadow-abi3t/threads.abi3t.so
+```
+
+The file also runs on the regular CPython 3.15. The usual `.abi3.so` does not run on `python3.15t`; the two can lie side
+by side in one folder. [Building](../building.md#the-two-flavors) has the details.
+
+On such a build, `py: Python` means that this thread is *attached* to the interpreter and may use its objects. It no
+longer means that no other thread does. `allow_threads` is still right around long computations: it detaches the thread,
+and the garbage collector, which stops all attached threads, need not wait for it.
+
+### Classes that many threads use
+
+This class works without a GIL. It counts with an atomic, keeps its data behind a lock, and holds a Python function:
+
+<!-- module: threads -->
+```rust
+use pyttle::{PyShared, pyclass};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+/// Collects numbers and reports the mean of every hundred.
+pub struct Collector {
+    seen: AtomicU64,
+    batch: Mutex<Vec<f64>>,
+    report: PyShared,
+}
+
+pyclass! {
+    mod collector_glue;
+    /// Collector(report): calls report(mean) for every hundred numbers added.
+    class Collector("threads.Collector") {
+        #[new]
+        fn new(report: PyShared) -> PyResult<Collector> {
+            Ok(Collector { seen: AtomicU64::new(0), batch: Mutex::new(Vec::new()), report })
+        }
+
+        #[getter]
+        fn seen(&self) -> u64 {
+            self.seen.load(Ordering::Relaxed)
+        }
+
+        fn add(&self, py: Python, value: f64) -> PyResult<()> {
+            self.seen.fetch_add(1, Ordering::Relaxed);
+            let full = {
+                let mut batch = self.batch.lock().unwrap_or_else(PoisonError::into_inner);
+                batch.push(value);
+                if batch.len() < 100 { None } else { Some(std::mem::take(&mut *batch)) }
+            }; // the lock is released here, before any Python code runs
+            if let Some(batch) = full {
+                self.report.get(py).call1(batch.iter().sum::<f64>() / 100.0)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn threads_init(_py: Python, module: &PyModule) -> PyResult<()> {
+    gil_fns::register(module)?;
+    signal_fns::register(module)?;
+    module.add_class::<Collector>()
+}
+
+pymodule!(PyInit_threads, "threads", "The code of the threads page.", threads_init);
+```
+
+<!-- session: threads -->
+```pycon
+>>> means = []
+>>> collector = threads.Collector(means.append)
+>>> def work(value):
+...     for _ in range(1000):
+...         collector.add(value)
+>>> with ThreadPoolExecutor(8) as pool:
+...     _ = list(pool.map(work, [1.5] * 8))
+>>> collector.seen, len(means), set(means)
+(8000, 80, {1.5})
+```
+
+### What the compiler checks
+
+In the free-threaded build a class must be `Send` and `Sync`: any thread may use its value, several may at once, and any may
+drop it. A class that is not does not compile. The error points at the class and names the trait `ThreadSafe`, which every
+`Send + Sync` type has. The build for the GIL makes no such demand, so existing classes keep working there.
+
+| Instead of | Write |
+|---|---|
+| `Cell<i64>` | `AtomicI64` |
+| `RefCell<T>` | `Mutex<T>` or `RwLock<T>` |
+| `Rc<T>` | `Arc<T>` |
+| `PyObject` | `PyShared`: the same reference, which gives out its object for a token: `shared.get(py)` |
+
+These work in both builds. This much holds for all safe Rattle code:
+
+- Two threads never have a `&mut self` of one object, nor one a `&mut self` and another a `&self`. On an instance of a
+  `mutable` class, the later call raises `RuntimeError: already borrowed`, as a call that comes back to the object does.
+- Python objects are only used by attached threads, and are not freed while you hold them. (One exception, in both builds: a
+  `PyObject` in a `thread_local!` is dropped after the thread has left the interpreter. Keep a `PyShared` there.)
+- `PyDict::items` and the conversions from `dict` see the dict as it is at one moment. Lists are read item by item, so a
+  list that shrinks meanwhile raises `IndexError`; a set that changes size raises `RuntimeError`. Both are what Python
+  code gets.
+
+### What is up to you
+
+- **Run no Python code while you hold a lock**: no call, no conversion, no drop of a `PyObject`. That code may need another
+  thread, and that one may be waiting for your lock: neither goes on. Take the data out first, as `add` does.
+- **Two calls are not one step.** Another thread can come between `collector.seen` and the next line, and between two
+  methods of a mutable class. An operation that has to be whole is one method. Threads that share a mutable object need a
+  `threading.Lock` around their calls, or a class like the one above, which waits instead of raising.
+- **Arrays**: nobody stops another thread from writing to the items while you read them. See
+  [Buffers](buffers.md#arrays-that-change).
+- **`unsafe` code and C files.** No compiler checks these for threads, and "the GIL is held" is no longer a reason why
+  something is sound. pyttle does not build such a crate for free-threaded Python until its `pymodule!` says which it is:
+
+  ```rust
+  pymodule!(PyInit_fast, "fast", "..", fast_init, gil_used = false);   // I made sure of it
+  pymodule!(PyInit_old, "old", "..", old_init, gil_used = true);       // it needs the GIL
+  ```
+
+With `gil_used = true`, Python turns the GIL on when it imports the module, for the whole process, and warns. Its user can
+overrule that (`-X gil=0`), so the classes are checked all the same. Without the word, a module declares that it does not
+need the GIL: the compiler has checked all there is.
+
+What this gives: the function `count_holding` of [`examples/primes`](../../examples/primes/README.md) never releases the
+GIL. On `python3.15t`, four threads on four cores finish the work in about a quarter of the time that one takes; with a GIL,
+in the same time. Threads that all use *one* object gain less: they take turns at its reference count, however little they
+do with it.
+
 ## Not supported
 
-- The free-threaded build of CPython: the import raises `ImportError`.
-- Sub-interpreters: modules use single-phase initialization and keep their classes in statics.
+- Free-threaded builds before 3.15: they have no stable ABI. The import raises `ImportError`.
+- Sub-interpreters: modules keep their classes in statics.

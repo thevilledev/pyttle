@@ -87,7 +87,8 @@ The test suite builds and runs this page's code, like all code in the documentat
 ## Quick start
 
 You need Linux on x86-64, Python 3.11 to 3.15 with its headers (`python3-dev`), a C compiler as `cc`, and a Rust
-toolchain (tested with 1.97).
+toolchain (tested with 1.97). Free-threaded Python works from 3.15 on: see
+[The two flavors](docs/building.md#the-two-flavors).
 
 ```sh
 git clone https://github.com/thevilledev/pyttle && cd pyttle
@@ -125,6 +126,8 @@ Both backends compile the same sources and must pass the same tests.
 - NumPy arrays in and out without copies, through the buffer protocol.
 - Releasing the GIL, Ctrl-C handling, and a guard against runaway recursion between Python and native code.
 - One binary for Python 3.11 to 3.15 (limited API, `abi3`).
+- Free-threaded Python 3.15 (`python3.15t`), as a second binary from the same sources (`abi3t`). The compiler refuses classes
+  that are not made for threads.
 - Build and test tools that need only Python's standard library, and pytest for the tests.
 
 ## Compared with PyO3
@@ -139,7 +142,7 @@ Both backends compile the same sources and must pass the same tests.
 | maturin | `tools/pyext.py` (no wheels) |
 
 Missing: panics as exceptions, `__traverse__`, inheritance between native classes, attaching native threads to
-Python, async, the free-threaded build, PyPy, and any platform but x86-64 Linux. The [full comparison](docs/pyo3.md)
+Python, async, free-threaded builds before 3.15, PyPy, and any platform but x86-64 Linux. The [full comparison](docs/pyo3.md)
 has the details.
 
 ## Limits you should know
@@ -150,6 +153,9 @@ has the details.
   below your module proved: see [Verified cores](docs/verified.md) for what that covers.
 - **A panic ends the Python process**, and so does running out of memory in an ordinary allocation. There is no
   `PanicException`. Return errors instead; [Errors](docs/guide/errors.md#panics) says how to stay clear.
+- **On free-threaded Python, tests stand behind the threads too.** The compiler checks your classes, and pyttle's own code was
+  tested with many threads at once, which finds races but proves none absent. Arrays that another thread writes to while you
+  read them are [your responsibility](docs/guide/buffers.md#arrays-that-change), and object arrays are refused.
 - Rattle is a research preview ("not maintained", its README says), and this repository was tested with one revision
   of it.
 

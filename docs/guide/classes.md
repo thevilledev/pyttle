@@ -136,11 +136,13 @@ take `py: Python` as their last parameter.
 
 ## Mutable classes
 
-A class is **frozen** by default: methods take `&self`, and state that changes sits in a `Cell` or `RefCell`.
+A class is **frozen** by default: methods take `&self`, and state that changes sits in an atomic or a `Mutex`. (A `Cell` or
+`RefCell` does it too, but only in modules for Python with a GIL: see
+[Free-threaded Python](threads.md#what-the-compiler-checks).)
 
 A class with the flag `mutable` also allows `&mut self`. Python code can call back into an object while one of
 its methods runs, so each instance carries a borrow flag; a call that would alias a mutable borrow raises
-`RuntimeError` instead.
+`RuntimeError` instead. On free-threaded Python the call may come from another thread, with the same result.
 
 <!-- module: classes -->
 ```rust
