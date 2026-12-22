@@ -10,12 +10,19 @@ backend-path = ["python"]
 name = "pyttle"
 version = "0.1.0"
 description = "Python extension modules in Rattle: the framework, and the tool that builds and packages them"
-readme = "README.md"
+readme = "python/README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "thevilledev" }]
-classifiers = ["Operating System :: POSIX :: Linux", "Private :: Do Not Upload"]
+keywords = ["rattle", "cpython", "native extensions", "rust"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Software Development :: Build Tools",
+]
 
 [project.scripts]
 pyttle = "pyttle.cli:main"

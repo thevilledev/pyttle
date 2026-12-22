@@ -265,6 +265,13 @@ def test_the_package_itself(tmp_path):
     code = "import sys; sys.path.insert(0, 'python'); from pyttle import _self; print(_self.build_wheel('.'))"
     name = subprocess.run([sys.executable, "-c", code], cwd=unpacked, capture_output=True, text=True, check=True).stdout.strip()
     with zipfile.ZipFile(tmp_path / name) as one, zipfile.ZipFile(unpacked / name) as two:
+        info = f"pyttle-{pyttle.__version__}.dist-info"
+        headers = email.message_from_bytes(one.read(f"{info}/METADATA"))
+        assert headers["License-Expression"] == "Apache-2.0"
+        assert not any(item.startswith("Private ::") for item in headers.get_all("Classifier", []))
+        for filename in ("LICENSE", "NOTICE"):
+            assert filename in headers.get_all("License-File")
+            assert one.read(f"{info}/licenses/{filename}") == (ROOT / filename).read_bytes()
         assert {n: one.read(n) for n in one.namelist()} == {n: two.read(n) for n in two.namelist()}
 
 
@@ -292,10 +299,10 @@ def test_new(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("origin, expected", [
-    (None, "git+https://github.com/thevilledev/pyttle"),
+    (None, None),
     ({"url": "https://example.org/x.git", "vcs_info": {"vcs": "git", "commit_id": "abc", "requested_revision": "main"}}, "git+https://example.org/x.git@abc"),
     ({"url": "file:///some%20folder/pyttle", "dir_info": {}}, "file:///some%20folder/pyttle"),
-    ({"url": "https://example.org/pyttle-0.1.0-py3-none-any.whl", "archive_info": {}}, "https://example.org/pyttle-0.1.0-py3-none-any.whl"),
+    ({"url": "file:///tmp/pyttle-0.1.0-py3-none-any.whl", "archive_info": {}}, None),
 ])
 def test_a_new_project_gets_pyttle_from_where_this_one_came(monkeypatch, origin, expected):
     class Installed:
@@ -303,7 +310,7 @@ def test_a_new_project_gets_pyttle_from_where_this_one_came(monkeypatch, origin,
             return json.dumps(origin) if origin else None
 
     monkeypatch.setattr(cli.importlib.metadata, "distribution", lambda name: Installed())
-    assert cli.requirement() == f"pyttle @ {expected}"
+    assert cli.requirement() == (f"pyttle @ {expected}" if expected else f"pyttle=={pyttle.__version__}")
 
 
 @pytest.mark.parametrize("tool, files, message", [
