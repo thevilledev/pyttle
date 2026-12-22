@@ -1,0 +1,6 @@
+from Prim.Native.Nat use ◌∣◌
+from RattleGenerated.Prelude use ℕ, ◌<◌, ◌≡◌, ◌⊎◌
+
+-- A prime is above 1, and its only divisors are 1 and itself. `d ∣ n` says that d divides n; × is "and", ⊎ is "or".
+abbrev pub Prime : ℕ → Type 0
+Prime n = (1 < n) × ((d : ℕ) → d ∣ n → (d ≡ 1) ⊎ (d ≡ n))

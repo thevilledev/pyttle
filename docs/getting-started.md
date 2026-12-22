@@ -305,6 +305,6 @@ The module is now `build/py/rattle/greeter.abi3.so`.
 
 ## Where to go next
 
-- The [examples](../examples/README.md): five small modules to read and run.
+- The [examples](../examples/README.md): six small modules to read and run.
 - The [guide](guide/README.md), one page per topic.
 - [Building](building.md): release builds, the manifest, all tools and environment variables.

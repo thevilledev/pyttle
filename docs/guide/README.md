@@ -15,5 +15,7 @@ One page per topic. The [tutorial](../getting-started.md) is the better start if
 The Rattle code of each page is compiled, and its Python sessions are run, by `tests/docs/test_docs.py` on both
 backends.
 
+To have a part of your code proved correct, see [Verified cores](../verified.md).
+
 For what is behind it, see [Architecture](../architecture.md); for the tools, [Building](../building.md). The doc
 comments in `crates/pyttle/src` describe every public item.
