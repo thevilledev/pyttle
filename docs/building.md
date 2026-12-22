@@ -7,6 +7,7 @@
 - [The tools](#the-tools)
 - [Environment variables](#environment-variables)
 - [Tests](#tests)
+- [Proofs](#proofs)
 - [Shipping a module](#shipping-a-module)
 - [When something goes wrong](#when-something-goes-wrong)
 
@@ -100,6 +101,7 @@ Further keys of a crate:
 | `csrc` | C files to link. An extension links those of every crate below it, so `pyttle`'s shim needs no mention. |
 | `stack`, `foreign_stack` | Rattle backend: bytes of the module's own stack (16 MiB) and of the part kept for C code (4 MiB). |
 | `max_lines` | a higher limit for the linter's rule on crate size |
+| `proved` | `true` for a `lib` that `tools/prove.py` proves ([Proofs](#proofs)); no build looks at it |
 | `license` | copied into the generated `Cargo.toml` (or once for all crates, in a table `[package]`) |
 
 A crate can also be split: put pure Rattle code in a `lib` crate, name it in `deps`, and test it with `#[test]`
@@ -120,6 +122,7 @@ functions, without Python (see `tools/rattle-build --test` below).
 | `tools/lint_rt.py crates examples` | checks the language subset that both compilers accept, `SAFETY:` comments, and explicit panics; `--rules` lists the rules |
 | `tools/pyapi_gen.py check\|rt` | checks the list of imported C functions against Python's headers, or regenerates `crates/pyttle_ffi/src/api.rt` from it |
 | `tools/check.sh` | runs all checks and tests |
+| `tools/prove.py [CRATE..]` | proves the crates with `proved = true` ([Proofs](#proofs)) |
 
 Run them with `python3` (the two `.sh` files with `sh`). `NAME` is a crate, or a folder with crates:
 `tools/pyext.py test examples`. Useful options of `tools/pyext.py`: `--backend`, `--release`, `--checked`
@@ -132,6 +135,7 @@ Run them with `python3` (the two `.sh` files with `sh`). `NAME` is a crate, or a
 |---|---|---|
 | `RATTLE` | the Rattle compiler | `build/rattle/compiler/rattle` |
 | `RATTLE_STD` | the folder with its compiled standard library | `build/rattle/std` |
+| `RATTLE_PROOFS` | the library proofs for `tools/prove.py` | `build/rattle/library-proofs` |
 | `PYEXT_BACKEND` | the backend when `--backend` is not given | `shadow` |
 | `PYTHON_REF` | the Python that runs the tests when `--python` is not given | the one that runs the tool |
 | `PYEXT_OUT` | where built modules go, one folder per backend | `build/py` |
@@ -165,6 +169,89 @@ python3 -m pytest                                                         # the 
 
 `test_binding.py` also compares the argument binder with Python's own on random calls, if `hypothesis` is installed.
 
+## Proofs
+
+You can have Rattle prove a crate: that its code is memory safe, and that it keeps the contracts you write. This is
+optional. Nothing else on this page needs it, no build runs it, and a crate opts in with one line of the manifest:
+
+```toml
+[crates.parser_core]
+path = "parser/core"
+proved = true
+
+[crates.parser]
+path = "parser"
+deps = ["pyttle", "parser_core"]
+kind = "pyext"
+```
+
+Only a `lib` crate can be proved, and it may depend on proved crates only. That rules out `pyttle` and every extension,
+because Rattle proves nothing about code that foreign code calls. So put the code worth proving in a crate of its own,
+which knows nothing of Python, and call it from a thin extension.
+
+### Set-up
+
+Proofs need the Rattle compiler and its standard library, set up [as above](#the-rattle-backend), and the proofs of that
+library, which are made once per compiler:
+
+```sh
+python3 tools/prove.py --prepare /path/to/rattle      # -> build/rattle/library-proofs, or $RATTLE_PROOFS
+```
+
+This runs the steps of Rattle's own Bazel rules without Bazel, and only reads the checkout. On a machine
+with 4 cores it took 11 minutes, up to 8.2 GB of memory, and 3 GB of disk for the result. Steps whose sources have not
+changed are skipped the next time. With `--contracts-only` it takes about 3 minutes and 3.1 GB of memory; that is
+enough for `--trial`.
+
+### Proving a crate
+
+```sh
+python3 tools/prove.py --trial parser_core            # while you write: the open goals, and what may be used for each
+python3 tools/prove.py parser_core                    # the proof, from scratch; without a name, of every proved crate
+```
+
+A small crate takes about ten seconds. The command ends with status 0 only if every step passed, and then prints what
+was established. `python3 tools/prove.py --check` checks just the manifest and the folders, and needs no compiler.
+
+How much a proof says is up to the crate:
+
+- **With no contract**, the crate is proved memory safe: no function of it has undefined behavior. Code in the Rust
+  dialect without `unsafe` mostly needs no proof by hand for this. It can still panic, or give a wrong answer.
+- **With contracts**, it also keeps those. `#[total]` says that a function does not panic and that it ends, and
+  `ensures` what it returns. Their definitions go into `specs/`, and proofs into `proofs/`, both written in AnTT; Rattle's
+  [guide](https://github.com/anthropics/rattle/blob/main/rattle/docs/GUIDE.md) explains them.
+
+rustc knows no contracts, so end each of their lines with `// @rattle`, which leaves it out of the rustc build:
+
+```rust
+#[total] // @rattle
+pub fn larger(x: u64, y: u64) -> u64
+    ensures { result ≡ specs.larger x y } // @rattle
+{
+    if x < y { y } else { x }
+}
+```
+
+### What a proof is worth
+
+`tools/prove.py` gets a *verdict* from the compiler for a program that contains the crate, which checks the crate's
+theorem together with those of the standard library that it rests on. It refuses holes and axioms. This establishes that
+the compiler's intermediate code of the crate, its MIR, keeps the contracts. It does not cover
+
+- **the extension module.** It is linked with `--unproved`, as before. Your Python-facing code, `pyttle`, its C shim and
+  Python itself are not proved, and a mistake in their `unsafe` code can break a proved crate too;
+- **the build of the proved crate itself.** The compiler makes the module's machine code from the same sources by a path
+  that no theorem covers, and the rustc build uses another compiler altogether;
+- **a caller's side of the contract.** Nothing checks a `requires` when unproved code calls the function. Prefer
+  functions without one, which accept every argument;
+- **running out of stack or memory**, and how long anything takes.
+
+And it trusts Rattle's front end, which reads the source and the contracts, its executable, which is not itself
+verified, and the proof checker. Rattle's
+[threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md) lists what is known to be
+wrong with them. A contract can also say less than it seems to, so read `specs/`, and see that the proof fails when you
+break the code.
+
 ## Shipping a module
 
 The `.abi3.so` is self-contained: copy it to where Python finds it (a folder on `sys.path`, a package). There is no
@@ -181,6 +268,7 @@ notices apply when you distribute it.
 | `dynamic module does not define module export function` | `pymodule!` spells another name than the manifest's `modules` |
 | the old code still runs | a Python process keeps the module it has imported: start a new one |
 | `recursion limit reached while expanding` | the crate root lacks `#![recursion_limit = "512"]` |
+| `no library proofs at ..` | `tools/prove.py --prepare` was not run for this compiler, or `RATTLE_PROOFS` names the wrong place |
 | `no object defines global::extern-allocate`, Rattle backend | the crate root lacks the three `// @rattle` lines |
 | Python dies with status 132 (SIGILL) or 134 (SIGABRT) | a panic in native code: see [Errors](guide/errors.md#panics) |
 | Python dies with status 133 (SIGTRAP), Rattle backend | the module's stack overflowed: see [threads](guide/threads.md#nested-calls-and-the-stack) |

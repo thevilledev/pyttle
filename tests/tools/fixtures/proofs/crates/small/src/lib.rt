@@ -1,0 +1,15 @@
+#![dialect(Rust)]
+//! One function with a contract, and one without.
+
+/// The larger of two numbers.
+#[total] // @rattle
+pub fn larger(x: u64, y: u64) -> u64
+    ensures { result ≡ specs.larger x y } // @rattle
+{
+    if x < y { y } else { x }
+}
+
+/// Safe, and no more: it panics if the index is too large, or the sum.
+pub fn after(numbers: &[u64], index: usize) -> u64 {
+    numbers[index] + 1
+}
