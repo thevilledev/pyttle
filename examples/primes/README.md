@@ -25,6 +25,7 @@ one call: 9592 primes
 ```
 
 Run it with `--time` for larger numbers and the time each way takes. If the machine has free cores, the last two
-ways are the faster ones.
+ways are the faster ones. On [free-threaded Python](../../docs/guide/threads.md#free-threaded-python) there is no GIL to
+hold, and the second way is as fast as they are.
 
 More: [The GIL and threads](../../docs/guide/threads.md).

@@ -1,4 +1,5 @@
 import signal
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -49,9 +50,13 @@ def progress_of_this_thread(function):
 
 
 def test_the_gil_is_released():
-    """With the GIL held this thread is stopped during the whole call, so it takes a step or two around it."""
+    """With the GIL held this thread is stopped during the whole call, so it takes a step or two around it. Where there is
+    no GIL to hold, no call stops anybody."""
     assert progress_of_this_thread(primes.count) > 10
-    assert progress_of_this_thread(primes.count_holding) < 10
+    if getattr(sys, "_is_gil_enabled", lambda: True)():
+        assert progress_of_this_thread(primes.count_holding) < 10
+    else:
+        assert progress_of_this_thread(primes.count_holding) > 10
 
 
 def test_ctrl_c_stops_the_call_that_checks_signals():

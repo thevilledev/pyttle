@@ -1,0 +1,249 @@
+//! What many threads use at once (test_free_threading.py, test_shared.py): `PyShared` in the values of classes, a mutable
+//! class whose value shows when two threads are in it together, and functions that look at Python's containers while
+//! other threads change them.
+
+use pyttle::{
+    IntoPyObject, ObjCell, PyBuffer, PyByteArray, PyDict, PyErr, PyList, PyModule, PyObject, PyRef, PyRefMut, PyResult, PyShared, Python,
+    pyclass, pyfunctions,
+};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+/// How many `Relay` and `Pair` values exist.
+static ALIVE: AtomicI64 = AtomicI64::new(0);
+/// A cell that threads fill and empty while others read it.
+static BUSY: ObjCell = ObjCell::new();
+
+thread_local! {
+    /// What a thread leaves behind is dropped when it is no longer attached.
+    static KEPT: RefCell<Vec<PyShared>> = RefCell::new(Vec::new());
+}
+
+/// A frozen class that owns Python objects.
+pub struct Relay {
+    target: PyShared,
+    last: Mutex<Option<PyShared>>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        ALIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pyclass! {
+    mod relay_glue;
+    /// Passes calls on to a Python object and keeps the last result.
+    class Relay("pydemo.Relay", weakref) {
+        #[new]
+        fn new(target: PyShared) -> PyResult<Relay> {
+            ALIVE.fetch_add(1, Ordering::Relaxed);
+            Ok(Relay { target, last: Mutex::new(None) })
+        }
+
+        #[getter]
+        fn target(&self, py: Python) -> PyObject {
+            self.target.get(py).clone()
+        }
+
+        fn __call__(&self, py: Python, argument: &PyObject) -> PyResult<PyObject> {
+            let result = self.target.get(py).call1(argument)?;
+            let kept = PyShared::new(result.clone());
+            // The old value is dropped after the lock is released: that may run Python code.
+            let old = self.last.lock().unwrap_or_else(PoisonError::into_inner).replace(kept);
+            drop(old);
+            Ok(result)
+        }
+
+        #[getter]
+        fn last(&self, py: Python) -> Option<PyObject> {
+            self.last.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|it| it.get(py).clone())
+        }
+    }
+}
+
+/// Two numbers that are equal whenever no method that changes them is running.
+pub struct Pair {
+    left: i64,
+    right: i64,
+    /// Written in the middle of a change, so that the optimizer cannot join the two writes.
+    trace: Vec<i64>,
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        ALIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Pair {
+    fn change(&mut self, spins: u32) {
+        self.left = self.left.wrapping_add(1);
+        self.trace.clear();
+        for spin in 0..spins {
+            self.trace.push(i64::from(spin));
+        }
+        self.right = self.right.wrapping_add(1);
+    }
+
+    fn is_torn(&self, spins: u32) -> bool {
+        let left = self.left;
+        let traced = (0..spins).fold(0, |sum: i64, spin| sum.wrapping_add(self.trace.get(spin as usize).copied().unwrap_or(0)));
+        std::hint::black_box(traced);
+        left != self.right
+    }
+}
+
+pyclass! {
+    mod pair_glue;
+    /// A mutable class whose value is torn if two threads are ever in it together.
+    class Pair("pydemo.Pair", mutable, subclass) {
+        #[new]
+        fn new() -> PyResult<Pair> {
+            ALIVE.fetch_add(1, Ordering::Relaxed);
+            Ok(Pair { left: 0, right: 0, trace: Vec::new() })
+        }
+
+        /// Adds one to both numbers; `spins` makes it take longer.
+        fn bump(&mut self, spins: u32 = 8) {
+            self.change(spins);
+        }
+
+        /// Whether the numbers differ, which no caller may ever see.
+        fn torn(&self, spins: u32 = 8) -> bool {
+            self.is_torn(spins)
+        }
+
+        #[getter]
+        fn values(&self) -> (i64, i64) {
+            (self.left, self.right)
+        }
+    }
+}
+
+pyfunctions! {
+    mod shared_fns;
+
+    /// The flavor of this file: "abi3" or "abi3t".
+    fn flavor() -> &'static str {
+        crate::flavor::NAME
+    }
+
+    /// `rounds` tries to change (or, with `read`, to look at) a pair, without going back to Python in between: (how many
+    /// got the borrow, how many saw a torn pair).
+    fn hammer(pair: &PyObject, rounds: u64, read: bool = false, spins: u32 = 4) -> PyResult<(u64, u64)> {
+        let (mut done, mut torn) = (0, 0);
+        for _ in 0..rounds {
+            if read {
+                if let Ok(pair) = pair.extract::<PyRef<Pair>>() {
+                    done += 1;
+                    torn += u64::from(pair.is_torn(spins));
+                }
+            } else if let Ok(mut pair) = pair.extract::<PyRefMut<Pair>>() {
+                torn += u64::from(pair.is_torn(spins));
+                pair.change(spins);
+                done += 1;
+            }
+        }
+        Ok((done, torn))
+    }
+
+    fn alive() -> i64 {
+        ALIVE.load(Ordering::Relaxed)
+    }
+
+    /// Drops references while the thread is detached, on this thread and on one that Rattle starts.
+    fn drop_detached(py: Python, objects: Vec<PyShared>) -> PyResult<usize> {
+        let mut here = objects;
+        let there = here.split_off(here.len() / 2);
+        let counts = (here.len(), there.len());
+        let joined = py.allow_threads(|| {
+            let thread = std::thread::Builder::new().spawn(move || drop(there)).ok()?;
+            drop(here);
+            thread.join().ok()
+        });
+        joined.ok_or_else(|| PyErr::runtime_error("a thread failed"))?;
+        Ok(counts.0 + counts.1)
+    }
+
+    /// Keeps an object until the calling thread ends; the number of those it keeps.
+    fn keep_for_this_thread(object: PyShared) -> usize {
+        KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            kept.push(object);
+            kept.len()
+        })
+    }
+
+    /// The number of (key, value) pairs that belong together, and of those that do not (`value != str(key)`).
+    fn matching_items(dict: &PyDict) -> PyResult<(usize, usize)> {
+        let (mut good, mut bad) = (0, 0);
+        for (key, value) in dict.items()? {
+            if key.str()? == value.extract::<String>()? { good += 1 } else { bad += 1 }
+        }
+        Ok((good, bad))
+    }
+
+    /// Looks up each of 0..count: (found, wrong).
+    fn matching_gets(dict: &PyDict, count: usize) -> PyResult<(usize, usize)> {
+        let (mut found, mut wrong) = (0, 0);
+        for key in 0..count {
+            if let Some(value) = dict.get(key)? {
+                found += 1;
+                wrong += usize::from(value.extract::<String>()? != key.to_string());
+            }
+        }
+        Ok((found, wrong))
+    }
+
+    /// Reads a list item by item until its end: the length of all texts in it.
+    fn text_length(list: &PyList) -> PyResult<usize> {
+        let (mut at, mut total) = (0, 0);
+        while let Ok(item) = list.get(at) {
+            total += item.extract::<String>()?.len();
+            at += 1;
+        }
+        Ok(total)
+    }
+
+    /// A copy of a bytearray, and whether all of its bytes were the same (writers fill it with one value).
+    fn bytes_agree(array: &PyByteArray) -> PyResult<(usize, bool)> {
+        let copy = array.to_vec()?;
+        Ok((copy.len(), copy.windows(2).all(|pair| pair.first() == pair.last())))
+    }
+
+    /// Copies a float64 array many times while others write to it: the sum of the last copy, and whether every copy kept
+    /// still while it was summed twice.
+    fn copies_keep_still(values: PyBuffer<f64>, rounds: usize = 20) -> PyResult<(f64, bool)> {
+        let (mut last, mut still) = (0.0, true);
+        for _ in 0..rounds {
+            let copy = values.to_vec()?;
+            last = copy.iter().sum::<f64>();
+            still = still && last == std::hint::black_box(&copy).iter().sum::<f64>();
+        }
+        Ok((last, still))
+    }
+
+    /// `array.write(at, data)`.
+    fn bytearray_write(array: &PyByteArray, at: usize, data: &[u8]) -> PyResult<()> {
+        array.write(at, data)
+    }
+
+    /// Reads and replaces the object of a static cell `rounds` times; the number of values that were no texts.
+    fn churn_cell(py: Python, rounds: usize) -> PyResult<usize> {
+        let mut wrong = 0;
+        for round in 0..rounds {
+            BUSY.set(py, format!("value {}", round).into_pyobject(py)?);
+            wrong += usize::from(!BUSY.get(py).is_some_and(|it| it.extract::<&str>().is_ok_and(|text| text.starts_with("value "))));
+        }
+        Ok(wrong)
+    }
+}
+
+pub fn register(py: Python, module: &PyModule) -> PyResult<()> {
+    let _ = py;
+    shared_fns::register(module)?;
+    module.add_class::<Relay>()?;
+    module.add_class::<Pair>()
+}

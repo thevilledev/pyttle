@@ -3,6 +3,7 @@
  * behind numpy's `_UFUNC_API` capsule. Linked beside pyttle's own shim (the crate's `csrc` in rattle.toml). The
  * define above must stay the first line: it keeps the extension abi3. */
 #include <Python.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,7 +16,8 @@ typedef PyObject *(*pynp_from_func_and_data)(pynp_loop *, void *const *, const c
 /* PyUFunc_None: the ufunc has no identity. */
 #define PYNP_IDENTITY_NONE (-1)
 
-static void **pynp_api = NULL;
+/* Set by pynp_init, always to the same table. Atomic, because threads may import the module at the same moment. */
+static _Atomic(void **) pynp_api = NULL;
 
 /* Imports NumPy's umath module and keeps its ufunc API table. 0, or -1 with ImportError set. */
 int pynp_init(void) {

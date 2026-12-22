@@ -14,6 +14,10 @@ from pydemo import Point
 
 KINDS = ["float64", "float32", "int64", "uint64", "int32", "uint32", "int16", "uint16", "int8", "uint8", "bool", "object"]
 
+# The abi3t flavor gives out no items of object arrays: another thread may replace one while it is read.
+OBJECTS = pydemo.flavor() == "abi3"
+needs_objects = pytest.mark.skipif(not OBJECTS, reason="abi3t refuses object arrays")
+
 DTYPE_CASES = [
     ("d", 8, "float64"), ("f", 4, "float32"), ("e", 2, "other"), ("g", 16, "other"),
     ("l", 8, "int64"), ("q", 8, "int64"), ("n", 8, "int64"), ("l", 4, "int32"), ("=l", 4, "int32"),
@@ -119,7 +123,7 @@ def test_every_numpy_dtype_against_every_element():
         values = np.zeros(4, dtype=dtype)
         name = np.dtype(dtype)
         expected = pydemo._selftest_dtype(memoryview(values).format, values.itemsize)
-        for kind in KINDS:
+        for kind in KINDS if OBJECTS else KINDS[:-1]:
             if kind == expected:
                 assert pydemo.accepts(kind, values) == (4, 1, [4], False), (dtype, kind)
             else:
@@ -192,6 +196,7 @@ def test_bool_items():
     assert pydemo.total(flags) == 3.0
 
 
+@needs_objects
 def test_object_arrays_in():
     np = numpy()
     items = np.array([1, "a", None, Point(1, 2), 2.5], dtype=object)
@@ -209,6 +214,18 @@ def test_object_arrays_in():
     assert sys.getrefcount(None) >= before - 4
 
 
+@pytest.mark.skipif(OBJECTS, reason="abi3 reads object arrays")
+def test_object_arrays_are_refused():
+    np = pytest.importorskip("numpy")
+    items = np.array([1, "a", None], dtype=object)
+    for call in (pydemo.kinds, pydemo.object_counts, pydemo.fill_points, lambda it: pydemo.accepts("object", it)):
+        with pytest.raises(TypeError, match="arrays of objects cannot be read safely while other threads run"):
+            call(items)
+    assert items.tolist() == [1, "a", None]
+    assert pydemo.raw_info(items, False)[0] == (b"O", 8, "object")  # that it is one can be seen
+
+
+@needs_objects
 def test_object_arrays_out():
     np = numpy()
     objects = np.empty(4, dtype=object)

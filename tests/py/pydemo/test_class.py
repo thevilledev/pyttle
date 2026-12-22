@@ -182,6 +182,16 @@ def test_refused_dunders():
     assert pydemo._selftest_refused(7) == "pyttle: special method '__len__' needs a native slot on an immutable class"
 
 
+def test_bases_with_a_dict_or_a_weak_list():
+    """In the abi3t flavor each class has its own place for them, and nobody would empty the base's."""
+    if pydemo.flavor() == "abi3":
+        assert pydemo._selftest_base(False, False) == "created"
+    else:
+        for own, missing in (((False, False), "dict"), ((True, False), "weakref"), ((False, True), "dict")):
+            assert pydemo._selftest_base(*own) == f"pyttle: the base class has `{missing}`, so this class needs it too"
+    assert pydemo._selftest_base(True, True) == "created"
+
+
 def test_uninitialized_instance():
     with raises(RuntimeError, match="^object is not initialized$"):
         pydemo._selftest_uninit()

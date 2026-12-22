@@ -6,8 +6,8 @@ use pyttle::{
     ClassSpec, CompareOp, Exc, IntoPyObject, PyClass, PyErr, PyModule, PyObject, PyResult, Python, TypeCell, ffi,
     pyclass, pyfunctions,
 };
-use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 pub struct Point {
     pub(crate) x: f64,
@@ -64,7 +64,7 @@ pyclass! {
 
         // Only equality: the ordering operators answer NotImplemented, so Python raises its own TypeError.
         fn __richcmp__(&self, other: &Point, op: CompareOp) -> PyResult<PyObject> {
-            // SAFETY: CPython holds the GIL while it calls tp_richcompare.
+            // SAFETY: CPython runs this on an attached thread when it calls tp_richcompare.
             let py = unsafe { Python::assume_gil_acquired() };
             match op {
                 CompareOp::Eq => (self.x == other.x && self.y == other.y).into_pyobject(py),
@@ -149,7 +149,7 @@ pyclass! {
         }
 
         fn __iter__(&self) -> Countdown {
-            Countdown { left: Cell::new(self.value) }
+            Countdown { left: AtomicI64::new(self.value) }
         }
 
         fn __call__(&self, times: i64 = 1) -> i64 {
@@ -186,7 +186,8 @@ pyclass! {
 }
 
 pub struct Countdown {
-    left: Cell<i64>,
+    /// Changed through `&self`, by any thread: each number is handed out once.
+    left: AtomicI64,
 }
 
 pyclass! {
@@ -196,20 +197,16 @@ pyclass! {
     class Countdown("pydemo.Countdown") {
         #[new]
         fn new(start: i64) -> PyResult<Countdown> {
-            Ok(Countdown { left: Cell::new(start) })
+            Ok(Countdown { left: AtomicI64::new(start) })
         }
 
         fn __iter__(&self) -> Countdown {
-            Countdown { left: Cell::new(self.left.get()) }
+            Countdown { left: AtomicI64::new(self.left.load(Ordering::Relaxed)) }
         }
 
         fn __next__(&self) -> PyResult<i64> {
-            let left = self.left.get();
-            if left <= 0 {
-                return Err(PyErr::new(Exc::StopIteration, ""));
-            }
-            self.left.set(left - 1);
-            Ok(left)
+            let next = |left: i64| if left > 0 { Some(left - 1) } else { None };
+            self.left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, next).map_err(|_| PyErr::new(Exc::StopIteration, ""))
         }
     }
 }
@@ -269,7 +266,7 @@ extern "C" fn frozen_dealloc(object: *mut ffi::PyObject) {
 /// `mp_length` through `ffi::fn_hash` (both are `Py_ssize_t (*)(PyObject *)`).
 extern "C" fn frozen_len(object: *mut ffi::PyObject) -> isize {
     let _stack = pyttle::stack::known();
-    // SAFETY: CPython holds the GIL while it calls a slot.
+    // SAFETY: CPython runs this on an attached thread when it calls a slot.
     let py = unsafe { Python::assume_gil_acquired() };
     // SAFETY: `object` is the live operand of len().
     let this = pyttle::class::payload::<Frozen>(unsafe { PyObject::borrowed(&object) });
@@ -279,7 +276,7 @@ extern "C" fn frozen_len(object: *mut ffi::PyObject) -> isize {
 extern "C" fn frozen_value(object: *mut ffi::PyObject, closure: *mut c_void) -> *mut ffi::PyObject {
     let _stack = pyttle::stack::known();
     let _ = closure;
-    // SAFETY: CPython holds the GIL while it calls a getter.
+    // SAFETY: CPython runs this on an attached thread when it calls a getter.
     let py = unsafe { Python::assume_gil_acquired() };
     // SAFETY: `object` is the live instance.
     let this = pyttle::class::payload::<Frozen>(unsafe { PyObject::borrowed(&object) });
@@ -297,7 +294,7 @@ impl PyClass for Frozen {
         spec.member("_ptr\0", ffi::Py_T_PYSSIZET, ffi::INSTANCE_PAYLOAD_OFFSET, true, "The payload address.\0");
         spec.slot(ffi::Py_mp_length, ffi::fn_hash(frozen_len));
         spec.getter("value\0", "The value.\0", frozen_value);
-        // SAFETY: class_spec runs inside type_object, which the caller entered with the GIL held.
+        // SAFETY: class_spec runs inside type_object, which has a token.
         let py = unsafe { Python::assume_gil_acquired() };
         match BaseMarker::type_object(py) {
             Ok(base) => spec.base = Some(base),
@@ -370,6 +367,19 @@ pyfunctions! {
             spec.set_richcmp(unused_richcmp);
         }
         spec.immutable = name == "__len__\0";
+        match pyttle::class::create_type(py, spec) {
+            Ok(_) => Ok(String::from("created")),
+            Err(error) => Ok(error.message(py)),
+        }
+    }
+
+    /// Tries to create a class whose base has an instance dict and a weak list, with and without its own; the error
+    /// text, or "created".
+    fn _selftest_base(py: Python, dict: bool, weakref: bool) -> PyResult<String> {
+        let mut spec = ClassSpec::new("pydemo.Derived\0", "\0", frozen_dealloc);
+        spec.base = Some(crate::holders::Holder::type_object(py)?);
+        spec.dict = dict;
+        spec.weakref = weakref;
         match pyttle::class::create_type(py, spec) {
             Ok(_) => Ok(String::from("created")),
             Err(error) => Ok(error.message(py)),

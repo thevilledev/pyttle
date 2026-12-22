@@ -223,9 +223,7 @@ pyfunctions! {
     fn bytearray_ops(py: Python, length: usize, fill: PyByteArray) -> PyResult<(PyByteArray, usize)> {
         let made = PyByteArray::zeroed(py, length)?;
         let mut fill = fill;
-        for (index, byte) in fill.as_mut_bytes().iter_mut().enumerate() {
-            *byte = (index % 256) as u8;
-        }
+        crate::flavor::count_up(&mut fill)?;
         Ok((made, fill.len()))
     }
 
@@ -284,7 +282,7 @@ pyfunctions! {
 /// METH_O with a bound `self`: returns `(self, argument)`.
 extern "C" fn pair_o(slf: *mut ffi::PyObject, argument: *mut ffi::PyObject) -> *mut ffi::PyObject {
     let _stack = pyttle::stack::known();
-    // SAFETY: CPython holds the GIL while it calls a builtin function.
+    // SAFETY: CPython calls a builtin function on an attached thread.
     let py = unsafe { Python::assume_gil_acquired() };
     // SAFETY: the bound self and the argument are live for the call.
     let items = unsafe { vec![PyObject::from_borrowed_ptr(slf), PyObject::from_borrowed_ptr(argument)] };
@@ -295,7 +293,7 @@ extern "C" fn pair_o(slf: *mut ffi::PyObject, argument: *mut ffi::PyObject) -> *
 extern "C" fn count_fast(slf: *mut ffi::PyObject, args: *const *mut ffi::PyObject, nargs: isize) -> *mut ffi::PyObject {
     let _stack = pyttle::stack::known();
     let _ = (slf, args);
-    // SAFETY: CPython holds the GIL while it calls a builtin function.
+    // SAFETY: CPython calls a builtin function on an attached thread.
     let py = unsafe { Python::assume_gil_acquired() };
     pyttle::callback::ret(py, nargs)
 }
