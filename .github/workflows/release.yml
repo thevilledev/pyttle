@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - pyproject.toml
+      - python/**
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check release version
+        if: github.event_name == 'release'
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != f"v{version}":
+              raise SystemExit(f"Expected release tag v{version}, got {tag}")
+          PY
+
+      - name: Test and build distributions
+        run: |
+          python -m pip install build twine pytest
+          python -m pytest tests/tools/test_package.py
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Build and import a generated extension using the packaged backend
+        run: |
+          rustup default stable
+          export PIP_NO_INDEX=1 PIP_FIND_LINKS="$PWD/dist"
+          cd "$RUNNER_TEMP"
+          python -m venv smoke
+          source smoke/bin/activate
+          python -m pip install pyttle
+          pyttle new fastmath
+          cd fastmath
+          python -m pip install .
+          python -I -c 'import fastmath; assert fastmath.greet("Rattle") == "Hello, Rattle!"'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/pyttle/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
