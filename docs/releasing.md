@@ -1,11 +1,47 @@
 # Releasing pyttle on PyPI
 
-Start in a clean checkout on x86-64 Linux with the [build prerequisites](building.md).
+## One-time setup
+
+Create a [GitHub environment](https://github.com/thevilledev/pyttle/settings/environments)
+named `pypi` and restrict deployments to tags matching `v*`. On your
+[PyPI publishing page](https://pypi.org/manage/account/publishing/), add a pending
+GitHub publisher with these values.
+
+| Field | Value |
+| --- | --- |
+| PyPI project | `pyttle` |
+| Owner | `thevilledev` |
+| Repository | `pyttle` |
+| Workflow filename | `release.yml` |
+| Environment | `pypi` |
+
+PyPI creates the project on the first successful upload. GitHub Actions authenticates
+with OpenID Connect, so you can leave repository secrets empty.
+
+## Publish a release
+
 Keep the version in `pyproject.toml` and `python/pyttle/__init__.py` in sync.
 The PyPI page uses `python/README.md`. The distribution includes the framework sources,
 tools, LICENSE and NOTICE, so publishing it makes those files public even from a private repository.
 
-## Build and check
+Run **Actions → Release → Run workflow** to test the build and review the
+`distributions` artifact. Manual runs and pull requests only build and check.
+
+To publish, [create a GitHub Release](https://github.com/thevilledev/pyttle/releases/new)
+from the intended commit with a tag matching `v` plus the package version, such as
+`v0.1.0`. Click **Publish release**. This also publishes releases marked as prereleases
+to the production PyPI index. Pushing a tag alone does not start the workflow.
+
+The [workflow](../.github/workflows/release.yml) checks the tag, runs the package
+tests, builds and checks both archives, then builds and imports a sample extension.
+Only the publish job can request an identity token. It uploads the checked archives.
+
+PyPI [does not allow reusing a distribution filename](https://pypi.org/help/#file-name-reuse).
+Use a new version for corrections.
+
+## Reproduce the checks locally
+
+Start in a clean checkout on x86-64 Linux with the [build prerequisites](building.md).
 
 Use a fresh output directory for each release. The default build creates the source
 archive first and builds the wheel from it.
@@ -35,17 +71,3 @@ The subshell keeps the offline settings local to this check.
   python -I -c 'import fastmath; assert fastmath.greet("Rattle") == "Hello, Rattle!"'
 )
 ```
-
-## Publish
-
-Review the two archives in `build/release/`. TestPyPI and PyPI use separate accounts
-and API tokens. Run the first command to stage a test release. Run the second only
-when ready to publish the same files publicly. Twine prompts for credentials.
-
-```sh
-python -m twine upload --repository testpypi build/release/*
-python -m twine upload --repository pypi build/release/*
-```
-
-PyPI [does not allow reusing a distribution filename](https://pypi.org/help/#file-name-reuse).
-Use a new version for corrections.
